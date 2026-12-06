@@ -1,10 +1,16 @@
 pub mod direct;
+pub mod grpc;
 pub mod http;
+pub mod hysteria2;
+pub mod reality;
 pub mod shadowsocks;
 pub mod socks5;
 pub mod tls;
 pub mod trojan;
+pub mod tuic;
 pub mod vless;
+pub mod vmess;
+pub mod wireguard;
 
 use std::collections::{HashMap, HashSet};
 use std::io;
@@ -97,7 +103,20 @@ impl OutboundManager {
             let ptype = proxy.proxy_type.trim().to_ascii_lowercase();
             let supported = matches!(
                 ptype.as_str(),
-                "socks5" | "socks" | "http" | "https" | "ss" | "shadowsocks" | "trojan" | "vless"
+                "socks5"
+                    | "socks"
+                    | "http"
+                    | "https"
+                    | "ss"
+                    | "shadowsocks"
+                    | "trojan"
+                    | "vless"
+                    | "vmess"
+                    | "hysteria2"
+                    | "hy2"
+                    | "tuic"
+                    | "wireguard"
+                    | "wg"
             );
             if supported {
                 entries.insert(proxy.name.clone(), OutboundEntry::Proxy(proxy));
@@ -309,6 +328,7 @@ impl OutboundManager {
                     &cfg.alpn,
                     cfg.network.as_deref(),
                     cfg.ws_opts.as_ref(),
+                    cfg.grpc_opts.as_ref(),
                     target,
                     &self.dns,
                 )
@@ -328,6 +348,93 @@ impl OutboundManager {
                     &cfg.alpn,
                     cfg.network.as_deref(),
                     cfg.ws_opts.as_ref(),
+                    cfg.grpc_opts.as_ref(),
+                    cfg.reality_opts.as_ref(),
+                    target,
+                    &self.dns,
+                )
+                .await
+            }
+            "vmess" => {
+                let uuid = cfg.uuid.as_deref().ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "VMess proxy missing `uuid`")
+                })?;
+                vmess::connect_vmess(
+                    &cfg.server,
+                    cfg.port,
+                    uuid,
+                    cfg.cipher.as_deref(),
+                    cfg.tls.unwrap_or(false),
+                    cfg.sni.as_deref(),
+                    cfg.skip_cert_verify,
+                    &cfg.alpn,
+                    cfg.network.as_deref(),
+                    cfg.ws_opts.as_ref(),
+                    cfg.grpc_opts.as_ref(),
+                    target,
+                    &self.dns,
+                )
+                .await
+            }
+            "hysteria2" | "hy2" => {
+                let password = cfg.password.as_deref().ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "Hysteria2 proxy missing `password`",
+                    )
+                })?;
+                hysteria2::connect_hysteria2(
+                    &cfg.server,
+                    cfg.port,
+                    password,
+                    cfg.sni.as_deref(),
+                    cfg.skip_cert_verify,
+                    &cfg.alpn,
+                    target,
+                    &self.dns,
+                )
+                .await
+            }
+            "tuic" => {
+                let uuid = cfg.uuid.as_deref().ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "TUIC proxy missing `uuid`")
+                })?;
+                let password = cfg.password.as_deref().unwrap_or_default();
+                tuic::connect_tuic(
+                    &cfg.server,
+                    cfg.port,
+                    uuid,
+                    password,
+                    cfg.sni.as_deref(),
+                    cfg.skip_cert_verify,
+                    &cfg.alpn,
+                    target,
+                    &self.dns,
+                )
+                .await
+            }
+            "wireguard" | "wg" => {
+                let private_key = cfg.private_key.as_deref().ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "WireGuard proxy missing `private-key`",
+                    )
+                })?;
+                let public_key = cfg.public_key.as_deref().ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "WireGuard proxy missing `public-key`",
+                    )
+                })?;
+                wireguard::connect_wireguard(
+                    &cfg.server,
+                    cfg.port,
+                    private_key,
+                    public_key,
+                    cfg.pre_shared_key.as_deref(),
+                    cfg.ip.as_deref(),
+                    cfg.mtu,
+                    cfg.reserved.as_deref(),
                     target,
                     &self.dns,
                 )

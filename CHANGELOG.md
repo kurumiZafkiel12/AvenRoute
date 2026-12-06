@@ -4,7 +4,7 @@
 
 - Add tolerant Mihomo/Clash YAML configuration import (`.yaml`/`.yml` and `-f` flag) while preserving legacy TOML compatibility.
 - Add `mixed-port` auto-detection, plain HTTP proxy forwarding, `allow-lan` / `bind-address`, SOCKS5/HTTP authentication, configurable `max-connections`, and SOCKS5 `UDP ASSOCIATE` relay.
-- Add `OutboundManager` with `socks5`, `http`/`https`, `shadowsocks` (AEAD), `trojan` (TLS/WS), and `vless` (TCP/TLS/WS) outbounds.
+- Add `OutboundManager` with pure-Rust `socks5`, `http`/`https`, `shadowsocks` (AEAD), `vmess` (AEAD + TLS/WS/gRPC), `trojan` (TLS/WS/gRPC), `vless` (TCP/TLS/Reality + WS/gRPC), `hysteria2` (QUIC), `tuic` (v5 QUIC), and `wireguard` (Noise_IKpsk2 + `smoltcp` userspace TCP) outbounds.
 - Add `proxy-groups` (`select`, `url-test`, `fallback`, `load-balance`), nested group cycle protection, and periodic health checks.
 - Upgrade routing engine with O(1) exact-domain maps and reversed-label suffix trie, supporting `DOMAIN`, `DOMAIN-SUFFIX`, `DOMAIN-KEYWORD`, `IP-CIDR`/`IP-CIDR6` (`no-resolve`), `DST-PORT`, `GEOIP` (`Country.mmdb`), `RULE-SET`, `MATCH`, and `rule`/`global`/`direct` modes.
 - Add `proxy-providers` and `rule-providers` (`file` and `http` with cache fallback).

@@ -97,12 +97,29 @@ pub struct DnsConfig {
     pub fallback: Vec<String>,
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone, Deserialize, Default)]
 pub struct WsOpts {
     #[serde(default)]
     pub path: Option<String>,
     #[serde(default)]
     pub headers: HashMap<String, String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct GrpcOpts {
+    #[serde(default, rename = "grpc-service-name")]
+    pub grpc_service_name: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct RealityOpts {
+    #[serde(default, rename = "public-key")]
+    pub public_key: Option<String>,
+    #[serde(default, rename = "short-id")]
+    pub short_id: Option<String>,
 }
 
 #[allow(dead_code)]
@@ -135,6 +152,10 @@ pub struct ProxyConfig {
     pub network: Option<String>,
     #[serde(default, rename = "ws-opts")]
     pub ws_opts: Option<WsOpts>,
+    #[serde(default, rename = "grpc-opts")]
+    pub grpc_opts: Option<GrpcOpts>,
+    #[serde(default, rename = "reality-opts")]
+    pub reality_opts: Option<RealityOpts>,
     #[serde(default)]
     pub udp: Option<bool>,
     #[serde(default)]
@@ -143,6 +164,32 @@ pub struct ProxyConfig {
     pub client_fingerprint: Option<String>,
     #[serde(default, rename = "alterId")]
     pub alter_id: Option<u16>,
+    // Hysteria2 / TUIC fields
+    #[serde(default)]
+    pub up: Option<String>,
+    #[serde(default)]
+    pub down: Option<String>,
+    #[serde(default)]
+    pub obfs: Option<String>,
+    #[serde(default, rename = "obfs-password")]
+    pub obfs_password: Option<String>,
+    #[serde(default, rename = "congestion-controller")]
+    pub congestion_controller: Option<String>,
+    // WireGuard fields
+    #[serde(default)]
+    pub ip: Option<String>,
+    #[serde(default)]
+    pub ipv6: Option<String>,
+    #[serde(default, rename = "private-key")]
+    pub private_key: Option<String>,
+    #[serde(default, rename = "public-key")]
+    pub public_key: Option<String>,
+    #[serde(default, rename = "pre-shared-key")]
+    pub pre_shared_key: Option<String>,
+    #[serde(default)]
+    pub mtu: Option<u16>,
+    #[serde(default)]
+    pub reserved: Option<Vec<u8>>,
     #[serde(flatten)]
     pub extra: HashMap<String, serde_yaml::Value>,
 }

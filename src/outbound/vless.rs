@@ -6,8 +6,10 @@ use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use uuid::Uuid;
 
-use crate::config::WsOpts;
+use crate::config::{GrpcOpts, RealityOpts, WsOpts};
 use crate::dns::DnsResolver;
+use crate::outbound::grpc::wrap_grpc;
+use crate::outbound::reality::connect_reality;
 use crate::outbound::tls::{BoxStream, connect_tcp, wrap_tls, wrap_ws};
 use crate::route::Target;
 
@@ -131,6 +133,8 @@ pub async fn connect_vless(
     alpn: &[String],
     network: Option<&str>,
     ws_opts: Option<&WsOpts>,
+    grpc_opts: Option<&GrpcOpts>,
+    reality_opts: Option<&RealityOpts>,
     target: &Target,
     dns: &DnsResolver,
 ) -> io::Result<BoxStream> {
@@ -141,8 +145,26 @@ pub async fn connect_vless(
     let mut stream: BoxStream = Box::new(tcp);
 
     let server_name = sni.unwrap_or(server);
-    if use_tls {
-        stream = wrap_tls(stream, server_name, skip_cert_verify, alpn).await?;
+    let is_grpc = network.is_some_and(|n| n.eq_ignore_ascii_case("grpc"));
+    let effective_alpn: Vec<String> = if alpn.is_empty() && is_grpc {
+        vec!["h2".to_owned()]
+    } else {
+        alpn.to_vec()
+    };
+
+    if let Some(ropts) = reality_opts
+        && let Some(pubkey) = ropts.public_key.as_deref()
+    {
+        stream = connect_reality(
+            stream,
+            server_name,
+            pubkey,
+            ropts.short_id.as_deref(),
+            &effective_alpn,
+        )
+        .await?;
+    } else if use_tls {
+        stream = wrap_tls(stream, server_name, skip_cert_verify, &effective_alpn).await?;
     }
 
     if network.is_some_and(|n| n.eq_ignore_ascii_case("ws")) {
@@ -155,6 +177,11 @@ pub async fn connect_vless(
             .map(String::as_str)
             .unwrap_or(server_name);
         stream = wrap_ws(stream, ws_host, path, headers).await?;
+    } else if is_grpc {
+        let svc = grpc_opts
+            .and_then(|g| g.grpc_service_name.as_deref())
+            .unwrap_or("GunService");
+        stream = wrap_grpc(stream, server_name, svc).await?;
     }
 
     let mut req = Vec::with_capacity(64);

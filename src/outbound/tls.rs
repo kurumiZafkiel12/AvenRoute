@@ -88,12 +88,7 @@ impl ServerCertVerifier for NoCertificateVerification {
     }
 }
 
-pub async fn wrap_tls(
-    stream: BoxStream,
-    sni: &str,
-    skip_cert_verify: bool,
-    alpn: &[String],
-) -> io::Result<BoxStream> {
+pub fn build_rustls_client_config(skip_cert_verify: bool, alpn: &[String]) -> ClientConfig {
     let mut config = if skip_cert_verify {
         ClientConfig::builder()
             .dangerous()
@@ -110,6 +105,16 @@ pub async fn wrap_tls(
     if !alpn.is_empty() {
         config.alpn_protocols = alpn.iter().map(|s| s.as_bytes().to_vec()).collect();
     }
+    config
+}
+
+pub async fn wrap_tls(
+    stream: BoxStream,
+    sni: &str,
+    skip_cert_verify: bool,
+    alpn: &[String],
+) -> io::Result<BoxStream> {
+    let config = build_rustls_client_config(skip_cert_verify, alpn);
 
     let server_name = ServerName::try_from(sni.to_owned())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, format!("invalid SNI: {sni}")))?;

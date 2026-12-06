@@ -34,9 +34,17 @@ With no arguments, AvenRoute starts with the built-in example TOML configuration
 - **HTTP (`port`)**: `CONNECT` tunneling, plain HTTP forwarding (`GET`/`POST`/...), and optional Basic `Proxy-Authorization`.
 - **`allow-lan` & `bind-address`**: bind to loopback or LAN interfaces (`0.0.0.0` / `*` / custom IP).
 
-### Outbound Protocols & Proxy Groups
+### Outbound Protocols & Proxy Groups (100% Pure Rust)
 - **Built-in**: `DIRECT`, `REJECT`, `PASS` (with local listener loopback protection).
-- **Protocols**: `socks5`, `http`/`https`, `ss` / `shadowsocks` (AEAD: `aes-128-gcm`, `aes-256-gcm`, `chacha20-ietf-poly1305`), `trojan` (TLS + optional WebSocket), `vless` (TCP/TLS + optional WebSocket).
+- **Protocols**:
+  - `socks5`, `http` / `https`
+  - `ss` / `shadowsocks` (AEAD: `aes-128-gcm`, `aes-256-gcm`, `chacha20-ietf-poly1305`)
+  - `vmess` (AEAD: `auto` / `aes-128-gcm` / `chacha20-poly1305` / `none`, TCP / TLS / WS / gRPC)
+  - `trojan` (TLS + optional WS / gRPC)
+  - `vless` (TCP / TLS / **XTLS Reality** + optional WS / **gRPC**)
+  - `hysteria2` / `hy2` (pure-Rust QUIC via `quinn`, HTTP/3 `/auth` + TCP stream framing)
+  - `tuic` (TUIC v5 over pure-Rust QUIC via `quinn`, TLS keying material auth + Connect)
+  - `wireguard` / `wg` (pure-Rust Noise_IKpsk2 + `smoltcp` userspace IP/TCP stack, no kernel driver required)
 - **Proxy Groups (`proxy-groups`)**: `select`, `url-test`, `fallback`, `load-balance`, nested groups with cycle detection, and `use:` expansion from `proxy-providers`.
 - Unsupported proxy types in imported YAML are gracefully preserved as placeholders with warnings instead of aborting startup.
 

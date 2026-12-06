@@ -1,4 +1,4 @@
-# AvenRoute 0.0.2 Mihomo-compatible YAML example
+# AvenRoute 0.0.2 Mihomo-compatible YAML example (pure Rust core)
 mixed-port: 7890
 allow-lan: false
 mode: rule
@@ -33,26 +33,69 @@ proxies:
     cipher: aes-256-gcm
     password: "replace-with-your-password"
 
-  - name: "Example-Trojan"
+  - name: "Example-VMess-WS"
+    type: vmess
+    server: vmess.example.com
+    port: 443
+    uuid: 00000000-0000-0000-0000-000000000000
+    alterId: 0
+    cipher: auto
+    tls: true
+    servername: vmess.example.com
+    network: ws
+    ws-opts:
+      path: /vmess
+
+  - name: "Example-Trojan-gRPC"
     type: trojan
     server: trojan.example.com
     port: 443
     password: "replace-with-your-password"
     sni: trojan.example.com
-    skip-cert-verify: false
+    network: grpc
+    grpc-opts:
+      grpc-service-name: GunService
 
-  - name: "Example-VLESS-WS"
+  - name: "Example-VLESS-Reality-gRPC"
     type: vless
-    server: vless.example.com
+    server: reality.example.com
     port: 443
     uuid: 00000000-0000-0000-0000-000000000000
     tls: true
-    servername: vless.example.com
-    network: ws
-    ws-opts:
-      path: /ws
-      headers:
-        Host: vless.example.com
+    servername: www.microsoft.com
+    network: grpc
+    grpc-opts:
+      grpc-service-name: grpc
+    reality-opts:
+      public-key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+      short-id: "01234567"
+
+  - name: "Example-Hysteria2"
+    type: hysteria2
+    server: hy2.example.com
+    port: 443
+    password: "replace-with-your-password"
+    sni: hy2.example.com
+    skip-cert-verify: false
+
+  - name: "Example-TUIC"
+    type: tuic
+    server: tuic.example.com
+    port: 443
+    uuid: 00000000-0000-0000-0000-000000000000
+    password: "replace-with-your-password"
+    sni: tuic.example.com
+    alpn:
+      - h3
+
+  - name: "Example-WireGuard"
+    type: wireguard
+    server: wg.example.com
+    port: 51820
+    ip: 10.0.0.2/32
+    private-key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+    public-key: "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB="
+    mtu: 1280
 
 proxy-groups:
   - name: "Proxy"
@@ -61,8 +104,12 @@ proxy-groups:
       - "Auto"
       - "Example-SOCKS5"
       - "Example-SS"
-      - "Example-Trojan"
-      - "Example-VLESS-WS"
+      - "Example-VMess-WS"
+      - "Example-Trojan-gRPC"
+      - "Example-VLESS-Reality-gRPC"
+      - "Example-Hysteria2"
+      - "Example-TUIC"
+      - "Example-WireGuard"
       - DIRECT
 
   - name: "Auto"

@@ -1,0 +1,301 @@
+use std::io;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll};
+
+use quinn::crypto::rustls::QuicClientConfig;
+use quinn::{ClientConfig, Endpoint, RecvStream, SendStream};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
+
+use crate::dns::DnsResolver;
+use crate::outbound::tls::{BoxStream, build_rustls_client_config};
+use crate::route::Target;
+
+pub struct QuicBiStream {
+    pub send: SendStream,
+    pub recv: RecvStream,
+    // Keep endpoint & connection alive for the lifetime of the stream
+    pub _conn: quinn::Connection,
+    pub _endpoint: Endpoint,
+}
+
+impl AsyncRead for QuicBiStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        Pin::new(&mut this.recv).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for QuicBiStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        Pin::new(&mut this.send)
+            .poll_write(cx, buf)
+            .map_err(|e| io::Error::new(io::ErrorKind::Other, e))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        Pin::new(&mut this.send)
+            .poll_flush(cx)
+            .map_err(|e| io::Error::new(io::ErrorKind::Other, e))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        Pin::new(&mut this.send)
+            .poll_shutdown(cx)
+            .map_err(|e| io::Error::new(io::ErrorKind::Other, e))
+    }
+}
+
+pub async fn dial_quic(
+    server: &str,
+    port: u16,
+    sni: Option<&str>,
+    skip_cert_verify: bool,
+    alpn: &[String],
+    dns: &DnsResolver,
+) -> io::Result<(Endpoint, quinn::Connection)> {
+    let addrs = dns.resolve(server, port).await?;
+    let remote = *addrs.first().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::NotFound, "no resolved address for QUIC server")
+    })?;
+
+    let tls_cfg = build_rustls_client_config(skip_cert_verify, alpn);
+    let quic_crypto = QuicClientConfig::try_from(tls_cfg)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("QUIC TLS config: {e}")))?;
+    let client_cfg = ClientConfig::new(Arc::new(quic_crypto));
+
+    let bind_addr = if remote.is_ipv4() {
+        "0.0.0.0:0"
+    } else {
+        "[::]:0"
+    };
+    let mut endpoint = Endpoint::client(bind_addr.parse().unwrap())?;
+    endpoint.set_default_client_config(client_cfg);
+
+    let server_name = sni.unwrap_or(server);
+    let conn = endpoint
+        .connect(remote, server_name)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("QUIC connect error: {e}")))?
+        .await
+        .map_err(|e| io::Error::new(io::ErrorKind::ConnectionRefused, format!("QUIC handshake failed: {e}")))?;
+
+    Ok((endpoint, conn))
+}
+
+pub async fn connect_hysteria2(
+    server: &str,
+    port: u16,
+    password: &str,
+    sni: Option<&str>,
+    skip_cert_verify: bool,
+    alpn: &[String],
+    target: &Target,
+    dns: &DnsResolver,
+) -> io::Result<BoxStream> {
+    let effective_alpn = if alpn.is_empty() {
+        vec!["h3".to_owned()]
+    } else {
+        alpn.to_vec()
+    };
+    let (endpoint, conn) = dial_quic(
+        server,
+        port,
+        sni,
+        skip_cert_verify,
+        &effective_alpn,
+        dns,
+    )
+    .await?;
+
+    // 1. Open HTTP/3 control stream (type 0x00) + empty SETTINGS frame (0x04, 0x00)
+    let mut ctrl_send = conn
+        .open_uni()
+        .await
+        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("Hysteria2 ctrl stream: {e}")))?;
+    ctrl_send.write_all(&[0x00, 0x04, 0x00]).await?;
+
+    // 2. Send Hysteria2 HTTP/3 POST /auth request with QPACK literal headers
+    let (mut auth_send, mut auth_recv) = conn
+        .open_bi()
+        .await
+        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("Hysteria2 auth stream: {e}")))?;
+
+    let headers_frame = build_h3_auth_frame(password);
+    auth_send.write_all(&headers_frame).await?;
+    auth_send
+        .finish()
+        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("Hysteria2 auth finish: {e}")))?;
+
+    // Read HTTP/3 auth response (expect H3 HEADERS frame containing status 233)
+    let resp_bytes = auth_recv
+        .read_to_end(4096)
+        .await
+        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("Hysteria2 auth read: {e}")))?;
+    if !resp_bytes.windows(3).any(|w| w == b"233") {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Hysteria2 authentication rejected (expected HTTP/3 status 233)",
+        ));
+    }
+
+    // 3. Open TCP request bidirectional stream: varint(0x401) + addr + padding
+    let (mut send, mut recv) = conn
+        .open_bi()
+        .await
+        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("Hysteria2 TCP stream: {e}")))?;
+
+    let authority = target.authority();
+    let mut req = Vec::with_capacity(32 + authority.len());
+    encode_quic_varint(0x401, &mut req);
+    encode_quic_varint(authority.len() as u64, &mut req);
+    req.extend_from_slice(authority.as_bytes());
+    encode_quic_varint(0, &mut req); // 0-byte padding
+    send.write_all(&req).await?;
+
+    // 4. Read TCP response header: status(1) + msg_len(varint) + msg + pad_len(varint) + pad
+    let status = recv.read_u8().await?;
+    let msg_len = read_quic_varint(&mut recv).await? as usize;
+    let mut msg = vec![0u8; msg_len.min(1024)];
+    if msg_len > 0 {
+        recv.read_exact(&mut msg)
+            .await
+            .map_err(|e| io::Error::new(io::ErrorKind::UnexpectedEof, e))?;
+    }
+    let pad_len = read_quic_varint(&mut recv).await? as usize;
+    if pad_len > 0 {
+        let mut pad = vec![0u8; pad_len.min(4096)];
+        recv.read_exact(&mut pad)
+            .await
+            .map_err(|e| io::Error::new(io::ErrorKind::UnexpectedEof, e))?;
+    }
+    if status != 0 {
+        let reason = String::from_utf8_lossy(&msg);
+        return Err(io::Error::new(
+            io::ErrorKind::ConnectionRefused,
+            format!("Hysteria2 TCP request failed (status {status}): {reason}"),
+        ));
+    }
+
+    Ok(Box::new(QuicBiStream {
+        send,
+        recv,
+        _conn: conn,
+        _endpoint: endpoint,
+    }))
+}
+
+fn build_h3_auth_frame(password: &str) -> Vec<u8> {
+    // QPACK encoded field section (Required Insert Count=0, Delta Base=0)
+    let mut qpack = vec![0x00, 0x00];
+    // Static indexed :method = POST (index 20 -> 0xC0 | 20 = 0xD4)
+    qpack.push(0xC0 | 20);
+    // Static indexed :scheme = https (index 23 -> 0xC0 | 23 = 0xD7)
+    qpack.push(0xC0 | 23);
+    // Literal :authority = hysteria (static name index 0 -> 0x50 | 0)
+    encode_qpack_literal_with_name_ref(&mut qpack, 0, b"hysteria");
+    // Literal :path = /auth (static name index 1 -> 0x50 | 1)
+    encode_qpack_literal_with_name_ref(&mut qpack, 1, b"/auth");
+    // Literal headers without name reference
+    encode_qpack_literal(&mut qpack, b"hysteria-auth", password.as_bytes());
+    encode_qpack_literal(&mut qpack, b"hysteria-cc-rx", b"0");
+    encode_qpack_literal(&mut qpack, b"hysteria-padding", b"avenroute002");
+
+    // HTTP/3 HEADERS frame: type=0x01 + varint(len) + qpack
+    let mut frame = Vec::with_capacity(8 + qpack.len());
+    encode_quic_varint(0x01, &mut frame);
+    encode_quic_varint(qpack.len() as u64, &mut frame);
+    frame.extend_from_slice(&qpack);
+    frame
+}
+
+fn encode_qpack_literal_with_name_ref(out: &mut Vec<u8>, static_idx: u8, value: &[u8]) {
+    // 01 N=0 T=1 (static) + 4-bit prefix index
+    out.push(0x50 | (static_idx & 0x0F));
+    encode_qpack_str(out, value);
+}
+
+fn encode_qpack_literal(out: &mut Vec<u8>, name: &[u8], value: &[u8]) {
+    // 001 N=0 H=0 + 3-bit prefix name length
+    encode_qpack_prefixed_int(out, 0x20, 3, name.len());
+    out.extend_from_slice(name);
+    encode_qpack_str(out, value);
+}
+
+fn encode_qpack_str(out: &mut Vec<u8>, val: &[u8]) {
+    // H=0 (plain ASCII) + 7-bit prefix length
+    encode_qpack_prefixed_int(out, 0x00, 7, val.len());
+    out.extend_from_slice(val);
+}
+
+fn encode_qpack_prefixed_int(out: &mut Vec<u8>, first_mask: u8, prefix_bits: u8, mut val: usize) {
+    let max_prefix = (1usize << prefix_bits) - 1;
+    if val < max_prefix {
+        out.push(first_mask | (val as u8));
+    } else {
+        out.push(first_mask | (max_prefix as u8));
+        val -= max_prefix;
+        while val >= 128 {
+            out.push(((val as u8) & 0x7F) | 0x80);
+            val >>= 7;
+        }
+        out.push(val as u8);
+    }
+}
+
+pub fn encode_quic_varint(val: u64, out: &mut Vec<u8>) {
+    if val < 64 {
+        out.push(val as u8);
+    } else if val < 16_384 {
+        let b = (val as u16 | 0x4000).to_be_bytes();
+        out.extend_from_slice(&b);
+    } else if val < 1_073_741_824 {
+        let b = (val as u32 | 0x8000_0000).to_be_bytes();
+        out.extend_from_slice(&b);
+    } else {
+        let b = (val | 0xC000_0000_0000_0000).to_be_bytes();
+        out.extend_from_slice(&b);
+    }
+}
+
+async fn read_quic_varint(recv: &mut RecvStream) -> io::Result<u64> {
+    let first = recv.read_u8().await?;
+    let tag = first >> 6;
+    let mut val = u64::from(first & 0x3F);
+    let extra = match tag {
+        0 => 0,
+        1 => 1,
+        2 => 3,
+        _ => 7,
+    };
+    for _ in 0..extra {
+        val = (val << 8) | u64::from(recv.read_u8().await?);
+    }
+    Ok(val)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quic_varint_and_h3_auth_frame() {
+        let mut buf = Vec::new();
+        encode_quic_varint(0x401, &mut buf);
+        assert_eq!(buf, vec![0x44, 0x01]);
+
+        let frame = build_h3_auth_frame("my-hy2-pass");
+        assert_eq!(frame[0], 0x01); // H3 HEADERS frame type
+        assert!(frame.windows(11).any(|w| w == b"my-hy2-pass"));
+    }
+}
