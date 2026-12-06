@@ -1,38 +1,64 @@
 # AvenRoute
 
-A single Rust proxy core with SOCKS5, HTTP CONNECT, and domain/IP routing.
+A Rust-native proxy core supporting **Mihomo (Clash Meta) YAML import**, multi-protocol outbounds, high-performance routing, built-in DNS/Fake-IP, providers, and Clash External Controller REST API.
 
 ## Run
 
-```powershell
-cargo run --locked -- avenroute.example.toml
-```
-
-The Windows binary accepts the same config path. With no arguments, it uses the included example defaults.
+### Mihomo YAML (recommended)
 
 ```powershell
-.\avenroute.exe .\avenroute.example.toml
-curl.exe --proxy socks5h://127.0.0.1:1080 https://example.com/
-curl.exe --proxy http://127.0.0.1:8080 https://example.com/
+cargo run -- -f avenroute.example.yaml
 ```
 
-## Routing
+Or with the release binary:
 
-Rules are evaluated from top to bottom. The first match chooses `direct` or `reject`. If nothing matches, `default_action` applies.
+```powershell
+.\avenroute.exe -f .\config.yaml
+curl.exe --proxy socks5h://127.0.0.1:7890 https://example.com/
+curl.exe --proxy http://127.0.0.1:7890 https://example.com/
+```
 
-| Match | Example | Behavior |
-|---|---|---|
-| `domain` | `api.example.com` | Exact, case-insensitive hostname match |
-| `domain_suffix` | `example.com` | Matches the domain and its subdomains |
-| `ip_cidr` | `192.0.2.0/24` or `2001:db8::/32` | Matches a literal address or an address returned by DNS |
+### Legacy TOML (v0.0.1 compatible)
 
-For a hostname with multiple addresses, the core applies rules to each candidate and only dials allowed addresses. A domain rejection that precedes all CIDR rules can be applied before DNS lookup. Supply internationalized names in ASCII Punycode form.
+```powershell
+cargo run -- avenroute.example.toml
+```
 
-Version 0.0.1 listens on loopback and permits up to 256 concurrent connections. It uses the operating system resolver. SOCKS5 supports unauthenticated TCP CONNECT. UDP, authentication, TUN, upstream proxy protocols, and Mihomo/sing-box config import are future features.
+With no arguments, AvenRoute starts with the built-in example TOML configuration.
+
+## Features (v0.0.2)
+
+### Inbound
+- **Mixed Port (`mixed-port`)**: auto-detects SOCKS5 (`0x05`) and HTTP on a single port.
+- **SOCKS5 (`socks-port`)**: TCP `CONNECT`, `UDP ASSOCIATE`, and optional username/password `authentication`.
+- **HTTP (`port`)**: `CONNECT` tunneling, plain HTTP forwarding (`GET`/`POST`/...), and optional Basic `Proxy-Authorization`.
+- **`allow-lan` & `bind-address`**: bind to loopback or LAN interfaces (`0.0.0.0` / `*` / custom IP).
+
+### Outbound Protocols & Proxy Groups
+- **Built-in**: `DIRECT`, `REJECT`, `PASS` (with local listener loopback protection).
+- **Protocols**: `socks5`, `http`/`https`, `ss` / `shadowsocks` (AEAD: `aes-128-gcm`, `aes-256-gcm`, `chacha20-ietf-poly1305`), `trojan` (TLS + optional WebSocket), `vless` (TCP/TLS + optional WebSocket).
+- **Proxy Groups (`proxy-groups`)**: `select`, `url-test`, `fallback`, `load-balance`, nested groups with cycle detection, and `use:` expansion from `proxy-providers`.
+- Unsupported proxy types in imported YAML are gracefully preserved as placeholders with warnings instead of aborting startup.
+
+### Routing & Providers
+- **Rule Engine**: `DOMAIN` (O(1) hash map), `DOMAIN-SUFFIX` (reversed-label suffix trie), `DOMAIN-KEYWORD`, `IP-CIDR` / `IP-CIDR6` (with `no-resolve`), `DST-PORT`, `GEOIP` (MaxMind `Country.mmdb`), `RULE-SET`, and `MATCH`.
+- **Modes**: `rule`, `global`, `direct` (hot-switchable via Clash API).
+- **DNS leak prevention**: proxied domains are forwarded directly to upstream proxies without local DNS lookup unless required by a non-`no-resolve` IP/GeoIP rule.
+- **Providers**: `proxy-providers` and `rule-providers` (`file` and `http` with local cache fallback; `domain`, `ipcidr`, and `classical` behaviors).
+
+### DNS & Clash External Controller API
+- **Built-in DNS (`dns`)**: UDP and DoH (`https://...`) upstreams with in-memory TTL cache, plus Fake-IP mapping (`enhanced-mode: fake-ip`, `fake-ip-range`, `fake-ip-filter`).
+- **External Controller (`external-controller` + `secret`)**: CORS-enabled Clash RESTful API compatible with MetaCubeXD / Yacd:
+  - `GET /version`
+  - `GET /configs`, `PATCH /configs`
+  - `GET /proxies`, `GET /proxies/{name}`, `PUT /proxies/{name}`, `GET /proxies/{name}/delay`
+  - `GET /rules`
+  - `GET /connections`
 
 ## Verify on Windows
 
 ```powershell
-cargo build --locked --release
+cargo test
+cargo build --release
 python tests/smoke.py target/release/avenroute.exe
 ```

@@ -1,0 +1,544 @@
+use std::collections::{BTreeMap, HashMap};
+use std::io;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::Path;
+
+use ipnet::IpNet;
+use serde::Deserialize;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RouteMode {
+    #[default]
+    Rule,
+    Global,
+    Direct,
+}
+
+impl RouteMode {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "rule" => Some(Self::Rule),
+            "global" => Some(Self::Global),
+            "direct" => Some(Self::Direct),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Rule => "rule",
+            Self::Global => "global",
+            Self::Direct => "direct",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthCredential {
+    pub username: String,
+    pub password: String,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub struct AppConfig {
+    pub socks5: Option<SocketAddr>,
+    pub http_connect: Option<SocketAddr>,
+    pub mixed: Option<SocketAddr>,
+    pub allow_lan: bool,
+    pub mode: RouteMode,
+    pub log_level: String,
+    pub max_connections: usize,
+    pub external_controller: Option<SocketAddr>,
+    pub secret: Option<String>,
+    pub authentication: Vec<AuthCredential>,
+    pub mmdb_path: Option<String>,
+    pub dns: DnsConfig,
+    pub proxies: Vec<ProxyConfig>,
+    pub proxy_groups: Vec<ProxyGroupConfig>,
+    pub proxy_providers: BTreeMap<String, ProxyProviderConfig>,
+    pub rule_providers: BTreeMap<String, RuleProviderConfig>,
+    pub rules: Vec<RawRule>,
+    pub default_target: String,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub enum RawRule {
+    /// Structured rule from TOML or parsed provider
+    Structured {
+        kind: String,
+        value: String,
+        target: String,
+        no_resolve: bool,
+    },
+    /// Raw Mihomo comma-separated rule string, e.g. "DOMAIN-SUFFIX,google.com,Proxy"
+    Mihomo(String),
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct DnsConfig {
+    #[serde(default)]
+    pub enable: bool,
+    #[serde(default)]
+    pub listen: Option<String>,
+    #[serde(default, rename = "enhanced-mode")]
+    pub enhanced_mode: Option<String>,
+    #[serde(default, rename = "fake-ip-range")]
+    pub fake_ip_range: Option<String>,
+    #[serde(default, rename = "fake-ip-filter")]
+    pub fake_ip_filter: Vec<String>,
+    #[serde(default, rename = "default-nameserver")]
+    pub default_nameserver: Vec<String>,
+    #[serde(default)]
+    pub nameserver: Vec<String>,
+    #[serde(default)]
+    pub fallback: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct WsOpts {
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub headers: HashMap<String, String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Deserialize)]
+pub struct ProxyConfig {
+    pub name: String,
+    #[serde(rename = "type")]
+    pub proxy_type: String,
+    #[serde(default)]
+    pub server: String,
+    #[serde(default)]
+    pub port: u16,
+    #[serde(default)]
+    pub cipher: Option<String>,
+    #[serde(default)]
+    pub password: Option<String>,
+    #[serde(default)]
+    pub uuid: Option<String>,
+    #[serde(default)]
+    pub username: Option<String>,
+    #[serde(default)]
+    pub tls: Option<bool>,
+    #[serde(default, alias = "servername")]
+    pub sni: Option<String>,
+    #[serde(default, rename = "skip-cert-verify")]
+    pub skip_cert_verify: bool,
+    #[serde(default)]
+    pub alpn: Vec<String>,
+    #[serde(default)]
+    pub network: Option<String>,
+    #[serde(default, rename = "ws-opts")]
+    pub ws_opts: Option<WsOpts>,
+    #[serde(default)]
+    pub udp: Option<bool>,
+    #[serde(default)]
+    pub flow: Option<String>,
+    #[serde(default, rename = "client-fingerprint")]
+    pub client_fingerprint: Option<String>,
+    #[serde(default, rename = "alterId")]
+    pub alter_id: Option<u16>,
+    #[serde(flatten)]
+    pub extra: HashMap<String, serde_yaml::Value>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Deserialize)]
+pub struct ProxyGroupConfig {
+    pub name: String,
+    #[serde(rename = "type")]
+    pub group_type: String,
+    #[serde(default)]
+    pub proxies: Vec<String>,
+    #[serde(default, rename = "use")]
+    pub use_providers: Vec<String>,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub interval: Option<u64>,
+    #[serde(default)]
+    pub tolerance: Option<u64>,
+    #[serde(flatten)]
+    pub extra: HashMap<String, serde_yaml::Value>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Deserialize)]
+pub struct ProxyProviderConfig {
+    #[serde(rename = "type")]
+    pub provider_type: String,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub interval: Option<u64>,
+    #[serde(default)]
+    pub filter: Option<String>,
+    #[serde(flatten)]
+    pub extra: HashMap<String, serde_yaml::Value>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Deserialize)]
+pub struct RuleProviderConfig {
+    #[serde(rename = "type")]
+    pub provider_type: String,
+    #[serde(default)]
+    pub behavior: Option<String>,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub interval: Option<u64>,
+    #[serde(default)]
+    pub format: Option<String>,
+    #[serde(flatten)]
+    pub extra: HashMap<String, serde_yaml::Value>,
+}
+
+// --- Legacy TOML format (v0.0.1 compatibility) ---
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LegacyTomlConfig {
+    socks5: SocketAddr,
+    http_connect: SocketAddr,
+    default_action: LegacyAction,
+    #[serde(default)]
+    rules: Vec<LegacyRule>,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum LegacyAction {
+    Direct,
+    Reject,
+}
+
+impl LegacyAction {
+    fn as_target(self) -> &'static str {
+        match self {
+            Self::Direct => "DIRECT",
+            Self::Reject => "REJECT",
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "match", rename_all = "snake_case", deny_unknown_fields)]
+enum LegacyRule {
+    Domain { value: String, action: LegacyAction },
+    DomainSuffix { value: String, action: LegacyAction },
+    IpCidr { value: IpNet, action: LegacyAction },
+}
+
+// --- Mihomo / Clash YAML format ---
+
+#[derive(Deserialize, Default)]
+struct MihomoYamlConfig {
+    #[serde(default)]
+    port: Option<u16>,
+    #[serde(default, rename = "socks-port")]
+    socks_port: Option<u16>,
+    #[serde(default, rename = "mixed-port")]
+    mixed_port: Option<u16>,
+    #[serde(default, rename = "allow-lan")]
+    allow_lan: bool,
+    #[serde(default, rename = "bind-address")]
+    bind_address: Option<String>,
+    #[serde(default)]
+    mode: Option<String>,
+    #[serde(default, rename = "log-level")]
+    log_level: Option<String>,
+    #[serde(default, rename = "max-connections")]
+    max_connections: Option<usize>,
+    #[serde(default, rename = "external-controller")]
+    external_controller: Option<String>,
+    #[serde(default)]
+    secret: Option<String>,
+    #[serde(default)]
+    authentication: Vec<String>,
+    #[serde(default, rename = "mmdb-path")]
+    mmdb_path: Option<String>,
+    #[serde(default)]
+    dns: DnsConfig,
+    #[serde(default)]
+    proxies: Vec<ProxyConfig>,
+    #[serde(default, rename = "proxy-groups")]
+    proxy_groups: Vec<ProxyGroupConfig>,
+    #[serde(default, rename = "proxy-providers")]
+    proxy_providers: BTreeMap<String, ProxyProviderConfig>,
+    #[serde(default, rename = "rule-providers")]
+    rule_providers: BTreeMap<String, RuleProviderConfig>,
+    #[serde(default)]
+    rules: Vec<String>,
+    #[serde(flatten)]
+    unknown: BTreeMap<String, serde_yaml::Value>,
+}
+
+pub fn load_config(path: Option<&Path>, content: &str) -> io::Result<AppConfig> {
+    let is_yaml = path
+        .and_then(|p| p.extension())
+        .and_then(|ext| ext.to_str())
+        .map(|ext| matches!(ext.to_ascii_lowercase().as_str(), "yaml" | "yml"))
+        .unwrap_or_else(|| looks_like_yaml(content));
+
+    if is_yaml {
+        parse_mihomo_yaml(content)
+    } else {
+        parse_legacy_toml(content)
+    }
+}
+
+fn looks_like_yaml(content: &str) -> bool {
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed.starts_with("[[") || trimmed.starts_with('[') {
+            return false;
+        }
+        if let Some(colon) = trimmed.find(':') {
+            let eq = trimmed.find('=');
+            if eq.is_none() || colon < eq.unwrap() {
+                return true;
+            }
+        }
+        return false;
+    }
+    false
+}
+
+fn parse_legacy_toml(content: &str) -> io::Result<AppConfig> {
+    let legacy: LegacyTomlConfig = toml::from_str(content)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("TOML parse error: {e}")))?;
+    if !legacy.socks5.ip().is_loopback() || !legacy.http_connect.ip().is_loopback() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "listeners must bind to loopback in legacy TOML config",
+        ));
+    }
+    let rules = legacy
+        .rules
+        .into_iter()
+        .map(|rule| match rule {
+            LegacyRule::Domain { value, action } => RawRule::Structured {
+                kind: "DOMAIN".to_owned(),
+                value,
+                target: action.as_target().to_owned(),
+                no_resolve: false,
+            },
+            LegacyRule::DomainSuffix { value, action } => RawRule::Structured {
+                kind: "DOMAIN-SUFFIX".to_owned(),
+                value,
+                target: action.as_target().to_owned(),
+                no_resolve: false,
+            },
+            LegacyRule::IpCidr { value, action } => RawRule::Structured {
+                kind: "IP-CIDR".to_owned(),
+                value: value.to_string(),
+                target: action.as_target().to_owned(),
+                no_resolve: false,
+            },
+        })
+        .collect();
+
+    Ok(AppConfig {
+        socks5: Some(legacy.socks5),
+        http_connect: Some(legacy.http_connect),
+        mixed: None,
+        allow_lan: false,
+        mode: RouteMode::Rule,
+        log_level: "info".to_owned(),
+        max_connections: 1024,
+        external_controller: None,
+        secret: None,
+        authentication: Vec::new(),
+        mmdb_path: None,
+        dns: DnsConfig::default(),
+        proxies: Vec::new(),
+        proxy_groups: Vec::new(),
+        proxy_providers: BTreeMap::new(),
+        rule_providers: BTreeMap::new(),
+        rules,
+        default_target: legacy.default_action.as_target().to_owned(),
+        warnings: Vec::new(),
+    })
+}
+
+fn parse_mihomo_yaml(content: &str) -> io::Result<AppConfig> {
+    let yaml: MihomoYamlConfig = serde_yaml::from_str(content)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("YAML parse error: {e}")))?;
+
+    let mut warnings = Vec::new();
+    for key in yaml.unknown.keys() {
+        warnings.push(format!("ignored unsupported YAML field: `{key}`"));
+    }
+
+    let bind_ip = resolve_bind_ip(yaml.allow_lan, yaml.bind_address.as_deref())?;
+    let mut mixed = yaml.mixed_port.map(|p| SocketAddr::new(bind_ip, p));
+    let socks5 = yaml.socks_port.map(|p| SocketAddr::new(bind_ip, p));
+    let http_connect = yaml.port.map(|p| SocketAddr::new(bind_ip, p));
+
+    if mixed.is_none() && socks5.is_none() && http_connect.is_none() {
+        mixed = Some(SocketAddr::new(bind_ip, 7890));
+        warnings.push("no inbound port specified; defaulting mixed-port to 7890".to_owned());
+    }
+
+    let mode = match yaml.mode.as_deref() {
+        Some(raw) => match RouteMode::parse(raw) {
+            Some(mode) => mode,
+            None => {
+                warnings.push(format!("unknown mode `{raw}`, falling back to `rule`"));
+                RouteMode::Rule
+            }
+        },
+        None => RouteMode::Rule,
+    };
+
+    let external_controller = match yaml.external_controller.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => {
+            let trimmed = raw.trim();
+            let normalized = if trimmed.starts_with(':') {
+                format!("127.0.0.1{trimmed}")
+            } else {
+                trimmed.to_owned()
+            };
+            match normalized.parse::<SocketAddr>() {
+                Ok(addr) => Some(addr),
+                Err(_) => {
+                    warnings.push(format!(
+                        "invalid external-controller address `{trimmed}`, controller disabled"
+                    ));
+                    None
+                }
+            }
+        }
+        _ => None,
+    };
+
+    let mut authentication = Vec::new();
+    for entry in &yaml.authentication {
+        if let Some((user, pass)) = entry.split_once(':') {
+            authentication.push(AuthCredential {
+                username: user.to_owned(),
+                password: pass.to_owned(),
+            });
+        } else {
+            warnings.push(format!("ignored malformed authentication entry `{entry}`"));
+        }
+    }
+
+    let rules = yaml.rules.into_iter().map(RawRule::Mihomo).collect();
+
+    Ok(AppConfig {
+        socks5,
+        http_connect,
+        mixed,
+        allow_lan: yaml.allow_lan,
+        mode,
+        log_level: yaml.log_level.unwrap_or_else(|| "info".to_owned()),
+        max_connections: yaml.max_connections.unwrap_or(1024).max(16),
+        external_controller,
+        secret: yaml.secret.filter(|s| !s.is_empty()),
+        authentication,
+        mmdb_path: yaml.mmdb_path,
+        dns: yaml.dns,
+        proxies: yaml.proxies,
+        proxy_groups: yaml.proxy_groups,
+        proxy_providers: yaml.proxy_providers,
+        rule_providers: yaml.rule_providers,
+        rules,
+        default_target: "DIRECT".to_owned(),
+        warnings,
+    })
+}
+
+fn resolve_bind_ip(allow_lan: bool, bind_address: Option<&str>) -> io::Result<IpAddr> {
+    if let Some(raw) = bind_address {
+        let trimmed = raw.trim();
+        if trimmed == "*" || trimmed == "0.0.0.0" {
+            return Ok(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+        }
+        if trimmed == "::" {
+            return Ok(IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED));
+        }
+        if let Ok(ip) = trimmed.parse::<IpAddr>() {
+            return Ok(ip);
+        }
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid bind-address: {trimmed}"),
+        ));
+    }
+    if allow_lan {
+        Ok(IpAddr::V4(Ipv4Addr::UNSPECIFIED))
+    } else {
+        Ok(IpAddr::V4(Ipv4Addr::LOCALHOST))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_mihomo_yaml_tolerantly() {
+        let yaml = r#"
+mixed-port: 7890
+allow-lan: true
+mode: rule
+external-controller: 127.0.0.1:9090
+secret: my-secret
+unknown-clash-field: 123
+proxies:
+  - name: LocalSocks
+    type: socks5
+    server: 127.0.0.1
+    port: 1080
+proxy-groups:
+  - name: Proxy
+    type: select
+    proxies:
+      - LocalSocks
+      - DIRECT
+rules:
+  - DOMAIN-SUFFIX,google.com,Proxy
+  - IP-CIDR,192.168.0.0/16,DIRECT,no-resolve
+  - MATCH,Proxy
+"#;
+        let cfg = load_config(Some(Path::new("config.yaml")), yaml).unwrap();
+        assert_eq!(cfg.mixed, Some("0.0.0.0:7890".parse().unwrap()));
+        assert_eq!(cfg.mode, RouteMode::Rule);
+        assert_eq!(cfg.proxies.len(), 1);
+        assert_eq!(cfg.proxy_groups.len(), 1);
+        assert_eq!(cfg.rules.len(), 3);
+        assert_eq!(cfg.warnings.len(), 1);
+    }
+
+    #[test]
+    fn parses_legacy_toml() {
+        let toml = r#"
+socks5 = "127.0.0.1:1080"
+http_connect = "127.0.0.1:8080"
+default_action = "direct"
+
+[[rules]]
+match = "domain_suffix"
+value = "example.invalid"
+action = "reject"
+"#;
+        let cfg = load_config(Some(Path::new("avenroute.example.toml")), toml).unwrap();
+        assert_eq!(cfg.socks5, Some("127.0.0.1:1080".parse().unwrap()));
+        assert_eq!(cfg.http_connect, Some("127.0.0.1:8080".parse().unwrap()));
+        assert_eq!(cfg.rules.len(), 1);
+    }
+}

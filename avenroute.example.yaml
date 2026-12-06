@@ -1,0 +1,82 @@
+# AvenRoute 0.0.2 Mihomo-compatible YAML example
+mixed-port: 7890
+allow-lan: false
+mode: rule
+log-level: info
+external-controller: 127.0.0.1:9090
+secret: ""
+
+dns:
+  enable: true
+  enhanced-mode: fake-ip
+  fake-ip-range: 198.18.0.1/16
+  fake-ip-filter:
+    - "*.lan"
+    - "localhost"
+  nameserver:
+    - 223.5.5.5
+    - https://dns.alidns.com/dns-query
+  fallback:
+    - https://cloudflare-dns.com/dns-query
+
+proxies:
+  - name: "Example-SOCKS5"
+    type: socks5
+    server: 127.0.0.1
+    port: 10808
+    udp: true
+
+  - name: "Example-SS"
+    type: ss
+    server: ss.example.com
+    port: 8388
+    cipher: aes-256-gcm
+    password: "replace-with-your-password"
+
+  - name: "Example-Trojan"
+    type: trojan
+    server: trojan.example.com
+    port: 443
+    password: "replace-with-your-password"
+    sni: trojan.example.com
+    skip-cert-verify: false
+
+  - name: "Example-VLESS-WS"
+    type: vless
+    server: vless.example.com
+    port: 443
+    uuid: 00000000-0000-0000-0000-000000000000
+    tls: true
+    servername: vless.example.com
+    network: ws
+    ws-opts:
+      path: /ws
+      headers:
+        Host: vless.example.com
+
+proxy-groups:
+  - name: "Proxy"
+    type: select
+    proxies:
+      - "Auto"
+      - "Example-SOCKS5"
+      - "Example-SS"
+      - "Example-Trojan"
+      - "Example-VLESS-WS"
+      - DIRECT
+
+  - name: "Auto"
+    type: url-test
+    url: http://www.gstatic.com/generate_204
+    interval: 300
+    proxies:
+      - "Example-SOCKS5"
+      - "Example-SS"
+
+rules:
+  - DOMAIN-SUFFIX,example.invalid,REJECT
+  - DOMAIN-KEYWORD,ads-tracker,REJECT
+  - IP-CIDR,192.168.0.0/16,DIRECT,no-resolve
+  - IP-CIDR,127.0.0.0/8,DIRECT,no-resolve
+  - GEOIP,CN,DIRECT,no-resolve
+  - MATCH,Proxy

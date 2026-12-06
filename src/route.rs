@@ -1,32 +1,23 @@
+use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, RwLock};
 
 use ipnet::IpNet;
-use serde::Deserialize;
-use tokio::net::{TcpStream, lookup_host};
+use serde_json::{Value, json};
 
-#[derive(Clone, Copy, Deserialize, PartialEq)]
-#[serde(rename_all = "snake_case")]
-pub enum Action {
-    Direct,
-    Reject,
-}
+use crate::config::{RawRule, RouteMode};
+use crate::geoip::GeoIpDb;
+use crate::outbound::OutboundManager;
+use crate::outbound::tls::BoxStream;
 
-#[derive(Deserialize)]
-#[serde(tag = "match", rename_all = "snake_case", deny_unknown_fields)]
-pub enum Rule {
-    Domain { value: String, action: Action },
-    DomainSuffix { value: String, action: Action },
-    IpCidr { value: IpNet, action: Action },
-}
-
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 enum Host {
     Ip(IpAddr),
     Domain { name: String, absolute: bool },
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Target {
     host: Host,
     port: u16,
@@ -40,7 +31,7 @@ impl Target {
         let host = match host.parse::<IpAddr>() {
             Ok(ip) => Host::Ip(ip.to_canonical()),
             Err(_) => Host::Domain {
-                name: domain(host).ok_or_else(invalid_target)?,
+                name: normalize_domain(host).ok_or_else(invalid_target)?,
                 absolute: host.ends_with('.'),
             },
         };
@@ -65,15 +56,62 @@ impl Target {
         }
         Self::new(host, port)
     }
+
+    pub fn ip(&self) -> Option<IpAddr> {
+        match &self.host {
+            Host::Ip(ip) => Some(*ip),
+            Host::Domain { .. } => None,
+        }
+    }
+
+    pub fn domain_name(&self) -> Option<&str> {
+        match &self.host {
+            Host::Ip(_) => None,
+            Host::Domain { name, .. } => Some(name.as_str()),
+        }
+    }
+
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    pub fn host_str(&self) -> String {
+        match &self.host {
+            Host::Ip(ip) => ip.to_string(),
+            Host::Domain { name, .. } => name.clone(),
+        }
+    }
+
+    pub fn dns_name(&self) -> String {
+        match &self.host {
+            Host::Ip(ip) => ip.to_string(),
+            Host::Domain { name, absolute } => {
+                if *absolute {
+                    format!("{name}.")
+                } else {
+                    name.clone()
+                }
+            }
+        }
+    }
+
+    pub fn authority(&self) -> String {
+        match &self.host {
+            Host::Ip(IpAddr::V6(v6)) => format!("[{v6}]:{}", self.port),
+            Host::Ip(IpAddr::V4(v4)) => format!("{v4}:{}", self.port),
+            Host::Domain { name, .. } => format!("{name}:{}", self.port),
+        }
+    }
 }
 
 fn invalid_target() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, "invalid proxy target")
 }
 
-fn domain(value: &str) -> Option<String> {
-    let value = value.strip_suffix('.').unwrap_or(value);
-    if value.len() > 253
+pub fn normalize_domain(value: &str) -> Option<String> {
+    let value = value.trim().strip_suffix('.').unwrap_or(value.trim());
+    if value.is_empty()
+        || value.len() > 253
         || !value.split('.').all(|label| {
             (1..=63).contains(&label.len())
                 && !label.starts_with('-')
@@ -88,93 +126,510 @@ fn domain(value: &str) -> Option<String> {
     Some(value.to_ascii_lowercase())
 }
 
+// --- High-performance Domain Suffix Trie ---
+
+#[derive(Default)]
+struct SuffixTrieNode {
+    children: HashMap<String, SuffixTrieNode>,
+    target: Option<String>,
+}
+
+#[derive(Default)]
+struct SuffixTrie {
+    root: SuffixTrieNode,
+}
+
+impl SuffixTrie {
+    fn insert(&mut self, domain: &str, target: String) {
+        let mut node = &mut self.root;
+        for label in domain.rsplit('.') {
+            node = node.children.entry(label.to_owned()).or_default();
+        }
+        // First rule wins semantics
+        if node.target.is_none() {
+            node.target = Some(target);
+        }
+    }
+
+    fn find(&self, host: &str) -> Option<&str> {
+        let mut node = &self.root;
+        let mut matched: Option<&str> = None;
+        for label in host.rsplit('.') {
+            match node.children.get(label) {
+                Some(child) => {
+                    node = child;
+                    if let Some(t) = node.target.as_deref() {
+                        matched = Some(t);
+                    }
+                }
+                None => break,
+            }
+        }
+        matched
+    }
+}
+
+enum RuleStage {
+    DomainExact(HashMap<String, String>),
+    DomainSuffix(SuffixTrie),
+    DomainKeyword { keyword: String, target: String },
+    IpCidr { net: IpNet, target: String, no_resolve: bool },
+    GeoIp { country: String, target: String, no_resolve: bool },
+    DstPort { port: u16, target: String },
+    Match { target: String },
+}
+
+#[derive(Clone)]
+pub struct RuleSummary {
+    pub rule_type: String,
+    pub payload: String,
+    pub proxy: String,
+}
+
 pub struct Router {
-    rules: Vec<Rule>,
-    default_action: Action,
+    stages: Vec<RuleStage>,
+    summaries: Vec<RuleSummary>,
+    default_target: String,
+    global_target: String,
+    mode: RwLock<RouteMode>,
+    outbounds: Arc<OutboundManager>,
+    geoip: Arc<GeoIpDb>,
+    pub warnings: Vec<String>,
 }
 
 impl Router {
-    pub fn new(mut rules: Vec<Rule>, default_action: Action) -> io::Result<Self> {
-        for rule in &mut rules {
-            if let Rule::Domain { value, .. } | Rule::DomainSuffix { value, .. } = rule {
-                *value = domain(value).ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        format!("invalid rule domain: {value}"),
-                    )
-                })?;
-            }
+    pub fn new(
+        raw_rules: Vec<RawRule>,
+        rule_sets: &HashMap<String, Vec<RawRule>>,
+        default_target: String,
+        global_target: String,
+        mode: RouteMode,
+        outbounds: Arc<OutboundManager>,
+        geoip: Arc<GeoIpDb>,
+    ) -> Self {
+        let mut stages: Vec<RuleStage> = Vec::new();
+        let mut summaries: Vec<RuleSummary> = Vec::new();
+        let mut warnings = Vec::new();
+
+        for raw in raw_rules {
+            compile_raw_rule(
+                raw,
+                None,
+                rule_sets,
+                &mut stages,
+                &mut summaries,
+                &mut warnings,
+            );
         }
-        Ok(Self {
-            rules,
-            default_action,
-        })
+
+        Self {
+            stages,
+            summaries,
+            default_target,
+            global_target,
+            mode: RwLock::new(mode),
+            outbounds,
+            geoip,
+            warnings,
+        }
     }
 
-    // An unresolved address can affect a CIDR rule before any later match.
-    fn decision(&self, host: Option<&str>, ip: Option<IpAddr>) -> Option<Action> {
-        for rule in &self.rules {
-            match rule {
-                Rule::Domain { value, action } if host == Some(value.as_str()) => {
-                    return Some(*action);
-                }
-                Rule::DomainSuffix { value, action }
-                    if host.is_some_and(|host| {
-                        host == value
-                            || host
-                                .strip_suffix(value.as_str())
-                                .is_some_and(|prefix| prefix.ends_with('.'))
-                    }) =>
-                {
-                    return Some(*action);
-                }
-                Rule::IpCidr { value, action } if value.contains(&ip?) => return Some(*action),
-                _ => {}
-            }
-        }
-        Some(self.default_action)
+    pub fn mode(&self) -> RouteMode {
+        self.mode.read().map(|m| *m).unwrap_or(RouteMode::Rule)
     }
 
-    pub async fn connect(&self, target: &Target) -> io::Result<TcpStream> {
-        let (host, addresses) = match &target.host {
-            Host::Ip(ip) => (None, vec![SocketAddr::new(*ip, target.port)]),
-            Host::Domain { name, absolute } => {
-                if self.decision(Some(name), None) == Some(Action::Reject) {
-                    return Err(rejected());
-                }
-                let dns_name = if *absolute {
-                    format!("{name}.")
-                } else {
-                    name.clone()
-                };
-                let addresses = lookup_host((dns_name.as_str(), target.port))
-                    .await?
-                    .collect();
-                (Some(name.as_str()), addresses)
-            }
+    pub fn set_mode(&self, mode: RouteMode) {
+        if let Ok(mut guard) = self.mode.write() {
+            *guard = mode;
+        }
+    }
+
+    pub fn outbounds(&self) -> &Arc<OutboundManager> {
+        &self.outbounds
+    }
+
+    pub fn snapshot_rules(&self) -> Value {
+        let items: Vec<Value> = self
+            .summaries
+            .iter()
+            .map(|r| {
+                json!({
+                    "type": r.rule_type,
+                    "payload": r.payload,
+                    "proxy": r.proxy,
+                })
+            })
+            .collect();
+        json!({ "rules": items })
+    }
+
+    #[allow(dead_code)]
+    pub fn rule_count(&self) -> usize {
+        self.summaries.len()
+    }
+
+    /// Evaluate routing rules and return (outbound_name, effective_target, resolved_direct_addrs).
+    pub async fn decide(&self, target: &Target) -> (String, Target, Option<Vec<SocketAddr>>) {
+        // Fake-IP reverse lookup: restore original domain name if client dialed a Fake-IP
+        let effective_target = if let Some(ip) = target.ip()
+            && let Some(real_domain) = self.outbounds.dns().lookup_fake_ip(ip)
+            && let Ok(restored) = Target::new(&real_domain, target.port())
+        {
+            restored
+        } else {
+            target.clone()
         };
-        let mut failure = None;
-        let mut blocked = false;
-        for address in addresses {
-            if self.decision(host, Some(address.ip().to_canonical())) == Some(Action::Reject) {
-                blocked = true;
-                continue;
-            }
-            match TcpStream::connect(address).await {
-                Ok(stream) => return Ok(stream),
-                Err(error) => failure = Some(error),
+
+        match self.mode() {
+            RouteMode::Direct => return ("DIRECT".to_owned(), effective_target, None),
+            RouteMode::Global => return (self.global_target.clone(), effective_target, None),
+            RouteMode::Rule => {}
+        }
+
+        let host = effective_target.domain_name();
+        let port = effective_target.port();
+        let mut cached_ips: Option<Vec<SocketAddr>> = effective_target
+            .ip()
+            .map(|ip| vec![SocketAddr::new(ip, port)]);
+
+        for stage in &self.stages {
+            match stage {
+                RuleStage::DomainExact(map) => {
+                    if let Some(h) = host
+                        && let Some(t) = map.get(h)
+                    {
+                        return (t.clone(), effective_target, cached_ips);
+                    }
+                }
+                RuleStage::DomainSuffix(trie) => {
+                    if let Some(h) = host
+                        && let Some(t) = trie.find(h)
+                    {
+                        return (t.to_owned(), effective_target, cached_ips);
+                    }
+                }
+                RuleStage::DomainKeyword { keyword, target: t } => {
+                    if let Some(h) = host
+                        && h.contains(keyword.as_str())
+                    {
+                        return (t.clone(), effective_target, cached_ips);
+                    }
+                }
+                RuleStage::DstPort {
+                    port: rule_port,
+                    target: t,
+                } => {
+                    if port == *rule_port {
+                        return (t.clone(), effective_target, cached_ips);
+                    }
+                }
+                RuleStage::IpCidr {
+                    net,
+                    target: t,
+                    no_resolve,
+                } => {
+                    if cached_ips.is_none() {
+                        if *no_resolve {
+                            continue;
+                        }
+                        if let Ok(addrs) = self
+                            .outbounds
+                            .dns()
+                            .resolve(&effective_target.dns_name(), port)
+                            .await
+                        {
+                            cached_ips = Some(addrs);
+                        }
+                    }
+                    if let Some(addrs) = &cached_ips
+                        && addrs
+                            .iter()
+                            .any(|a| net.contains(&a.ip().to_canonical()))
+                    {
+                        return (t.clone(), effective_target, cached_ips);
+                    }
+                }
+                RuleStage::GeoIp {
+                    country,
+                    target: t,
+                    no_resolve,
+                } => {
+                    if cached_ips.is_none() {
+                        if *no_resolve {
+                            continue;
+                        }
+                        if let Ok(addrs) = self
+                            .outbounds
+                            .dns()
+                            .resolve(&effective_target.dns_name(), port)
+                            .await
+                        {
+                            cached_ips = Some(addrs);
+                        }
+                    }
+                    if let Some(addrs) = &cached_ips
+                        && addrs.iter().any(|a| {
+                            self.geoip
+                                .lookup_country(a.ip().to_canonical())
+                                .is_some_and(|c| c.eq_ignore_ascii_case(country))
+                        })
+                    {
+                        return (t.clone(), effective_target, cached_ips);
+                    }
+                }
+                RuleStage::Match { target: t } => {
+                    return (t.clone(), effective_target, cached_ips);
+                }
             }
         }
-        Err(failure.unwrap_or_else(|| {
-            if blocked {
-                rejected()
-            } else {
-                io::Error::new(io::ErrorKind::NotFound, "no destination addresses")
-            }
-        }))
+
+        (self.default_target.clone(), effective_target, cached_ips)
+    }
+
+    pub async fn connect(&self, target: &Target) -> io::Result<(BoxStream, String)> {
+        let (outbound_name, effective_target, _resolved) = self.decide(target).await;
+        if self.outbounds.is_reject(&outbound_name) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "rejected by routing rules",
+            ));
+        }
+        let stream = self
+            .outbounds
+            .connect(&outbound_name, &effective_target)
+            .await?;
+        Ok((stream, outbound_name))
     }
 }
 
-fn rejected() -> io::Error {
-    io::Error::new(io::ErrorKind::PermissionDenied, "rejected by routing rules")
+fn compile_raw_rule(
+    raw: RawRule,
+    override_target: Option<&str>,
+    rule_sets: &HashMap<String, Vec<RawRule>>,
+    stages: &mut Vec<RuleStage>,
+    summaries: &mut Vec<RuleSummary>,
+    warnings: &mut Vec<String>,
+) {
+    let (kind, value, target, no_resolve) = match raw {
+        RawRule::Structured {
+            kind,
+            value,
+            target,
+            no_resolve,
+        } => {
+            let final_target = override_target.unwrap_or(&target).to_owned();
+            (kind.to_ascii_uppercase(), value, final_target, no_resolve)
+        }
+        RawRule::Mihomo(line) => {
+            let parts: Vec<&str> = line.split(',').map(|s| s.trim()).collect();
+            if parts.is_empty() || parts[0].is_empty() {
+                return;
+            }
+            let kind = parts[0].to_ascii_uppercase();
+            if kind == "MATCH" || kind == "FINAL" {
+                let target = parts
+                    .get(1)
+                    .copied()
+                    .unwrap_or("DIRECT")
+                    .to_owned();
+                (kind, String::new(), target, false)
+            } else if parts.len() >= 3 {
+                let no_resolve = parts
+                    .iter()
+                    .skip(3)
+                    .any(|flag| flag.eq_ignore_ascii_case("no-resolve"));
+                (
+                    kind,
+                    parts[1].to_owned(),
+                    override_target.unwrap_or(parts[2]).to_owned(),
+                    no_resolve,
+                )
+            } else {
+                warnings.push(format!("ignored malformed rule `{line}`"));
+                return;
+            }
+        }
+    };
+
+    match kind.as_str() {
+        "RULE-SET" => {
+            if let Some(provider_rules) = rule_sets.get(&value) {
+                summaries.push(RuleSummary {
+                    rule_type: "RuleSet".to_owned(),
+                    payload: value.clone(),
+                    proxy: target.clone(),
+                });
+                for pr in provider_rules {
+                    compile_raw_rule(
+                        pr.clone(),
+                        Some(&target),
+                        rule_sets,
+                        stages,
+                        &mut Vec::new(), // Don't bloat /rules summary with 50k expanded lines
+                        warnings,
+                    );
+                }
+            } else {
+                warnings.push(format!("rule references unknown rule-provider `{value}`"));
+            }
+        }
+        "DOMAIN" => {
+            if let Some(norm) = normalize_domain(&value) {
+                summaries.push(RuleSummary {
+                    rule_type: "Domain".to_owned(),
+                    payload: norm.clone(),
+                    proxy: target.clone(),
+                });
+                if let Some(RuleStage::DomainExact(map)) = stages.last_mut() {
+                    map.entry(norm).or_insert(target);
+                } else {
+                    let mut map = HashMap::new();
+                    map.insert(norm, target);
+                    stages.push(RuleStage::DomainExact(map));
+                }
+            } else {
+                warnings.push(format!("invalid DOMAIN rule value `{value}`"));
+            }
+        }
+        "DOMAIN-SUFFIX" => {
+            if let Some(norm) = normalize_domain(&value) {
+                summaries.push(RuleSummary {
+                    rule_type: "DomainSuffix".to_owned(),
+                    payload: norm.clone(),
+                    proxy: target.clone(),
+                });
+                if let Some(RuleStage::DomainSuffix(trie)) = stages.last_mut() {
+                    trie.insert(&norm, target);
+                } else {
+                    let mut trie = SuffixTrie::default();
+                    trie.insert(&norm, target);
+                    stages.push(RuleStage::DomainSuffix(trie));
+                }
+            } else {
+                warnings.push(format!("invalid DOMAIN-SUFFIX rule value `{value}`"));
+            }
+        }
+        "DOMAIN-KEYWORD" => {
+            let kw = value.trim().to_ascii_lowercase();
+            if !kw.is_empty() {
+                summaries.push(RuleSummary {
+                    rule_type: "DomainKeyword".to_owned(),
+                    payload: kw.clone(),
+                    proxy: target.clone(),
+                });
+                stages.push(RuleStage::DomainKeyword {
+                    keyword: kw,
+                    target,
+                });
+            }
+        }
+        "IP-CIDR" | "IP-CIDR6" => match value.trim().parse::<IpNet>() {
+            Ok(net) => {
+                summaries.push(RuleSummary {
+                    rule_type: kind,
+                    payload: net.to_string(),
+                    proxy: target.clone(),
+                });
+                stages.push(RuleStage::IpCidr {
+                    net,
+                    target,
+                    no_resolve,
+                });
+            }
+            Err(_) => warnings.push(format!("invalid IP-CIDR rule value `{value}`")),
+        },
+        "GEOIP" => {
+            let code = value.trim().to_ascii_uppercase();
+            if !code.is_empty() {
+                summaries.push(RuleSummary {
+                    rule_type: "GeoIP".to_owned(),
+                    payload: code.clone(),
+                    proxy: target.clone(),
+                });
+                stages.push(RuleStage::GeoIp {
+                    country: code,
+                    target,
+                    no_resolve,
+                });
+            }
+        }
+        "DST-PORT" => match value.trim().parse::<u16>() {
+            Ok(port) => {
+                summaries.push(RuleSummary {
+                    rule_type: "DstPort".to_owned(),
+                    payload: port.to_string(),
+                    proxy: target.clone(),
+                });
+                stages.push(RuleStage::DstPort { port, target });
+            }
+            Err(_) => warnings.push(format!("invalid DST-PORT rule value `{value}`")),
+        },
+        "MATCH" | "FINAL" => {
+            summaries.push(RuleSummary {
+                rule_type: "Match".to_owned(),
+                payload: String::new(),
+                proxy: target.clone(),
+            });
+            stages.push(RuleStage::Match { target });
+        }
+        other => {
+            warnings.push(format!("ignored unsupported rule type `{other}`"));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::DnsConfig;
+    use crate::dns::DnsResolver;
+
+    #[tokio::test]
+    async fn mihomo_rules_order_and_no_resolve() {
+        let dns = Arc::new(DnsResolver::new(&DnsConfig::default()));
+        let outbounds = Arc::new(OutboundManager::new(
+            vec![],
+            &HashMap::new(),
+            vec![],
+            dns,
+            vec![],
+        ));
+        let geoip = Arc::new(GeoIpDb::load(None, None));
+        let rules = vec![
+            RawRule::Mihomo("IP-CIDR,192.168.0.0/16,DIRECT,no-resolve".to_owned()),
+            RawRule::Mihomo("DOMAIN-SUFFIX,google.com,Proxy".to_owned()),
+            RawRule::Mihomo("DOMAIN-KEYWORD,openai,Proxy".to_owned()),
+            RawRule::Mihomo("DST-PORT,8443,REJECT".to_owned()),
+            RawRule::Mihomo("MATCH,DIRECT".to_owned()),
+        ];
+        let router = Router::new(
+            rules,
+            &HashMap::new(),
+            "DIRECT".to_owned(),
+            "DIRECT".to_owned(),
+            RouteMode::Rule,
+            outbounds,
+            geoip,
+        );
+
+        let (out1, _, _) = router
+            .decide(&Target::new("mail.google.com", 443).unwrap())
+            .await;
+        assert_eq!(out1, "Proxy");
+
+        let (out2, _, _) = router
+            .decide(&Target::new("api.openai.com", 443).unwrap())
+            .await;
+        assert_eq!(out2, "Proxy");
+
+        let (out3, _, _) = router
+            .decide(&Target::new("example.com", 8443).unwrap())
+            .await;
+        assert_eq!(out3, "REJECT");
+
+        let (out4, _, _) = router
+            .decide(&Target::new("192.168.1.5", 80).unwrap())
+            .await;
+        assert_eq!(out4, "DIRECT");
+    }
 }

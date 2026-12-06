@@ -1,99 +1,270 @@
+mod api;
+mod config;
+mod dns;
+mod geoip;
 mod inbound;
+mod outbound;
+mod provider;
 mod route;
 
 use std::env;
 use std::error::Error;
 use std::io;
-use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
 
-use serde::Deserialize;
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
 
-use inbound::Inbound;
-use route::{Action, Router, Rule};
+use api::ApiState;
+use config::AuthCredential;
+use dns::DnsResolver;
+use geoip::GeoIpDb;
+use inbound::{ConnectionTracker, Inbound};
+use outbound::OutboundManager;
+use route::Router;
 
 const EXAMPLE: &str = include_str!("../avenroute.example.toml");
-const CONNECTION_LIMIT: usize = 256;
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Config {
-    socks5: SocketAddr,
-    http_connect: SocketAddr,
-    default_action: Action,
-    #[serde(default)]
-    rules: Vec<Rule>,
-}
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
-    let mut args = env::args_os().skip(1);
-    let config_path = args.next();
-    if args.next().is_some() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "usage: avenroute [config.toml]",
-        )
-        .into());
-    }
-    if config_path.as_deref().is_some_and(|arg| arg == "--version") {
-        println!("AvenRoute {}", env!("CARGO_PKG_VERSION"));
-        return Ok(());
-    }
-    if config_path
+    let args: Vec<String> = env::args().skip(1).collect();
+    let config_path: Option<PathBuf> = match args.as_slice() {
+        [] => None,
+        [arg] if arg == "--version" || arg == "-v" => {
+            println!("AvenRoute {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
+        [arg] if arg == "--help" || arg == "-h" => {
+            println!(
+                "usage: avenroute [-f config.yaml | config.toml]\n\
+                 Supports Mihomo/Clash YAML (.yaml/.yml) and legacy AvenRoute TOML (.toml).\n\
+                 Omit the config path to use the built-in example."
+            );
+            return Ok(());
+        }
+        [flag, path] if flag == "-f" || flag == "--config" => Some(PathBuf::from(path)),
+        [path] => Some(PathBuf::from(path)),
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "usage: avenroute [-f config.yaml | config.toml]",
+            )
+            .into());
+        }
+    };
+
+    let base_dir = config_path
         .as_deref()
-        .is_some_and(|arg| arg == "--help" || arg == "-h")
-    {
-        println!(
-            "usage: avenroute [config.toml]\nOmit the config path to use the built-in example."
-        );
-        return Ok(());
-    }
-    let source = match config_path {
+        .and_then(|p| p.parent())
+        .map(PathBuf::from);
+    let source = match &config_path {
         Some(path) => std::fs::read_to_string(path)?,
         None => EXAMPLE.to_owned(),
     };
-    let config: Config = toml::from_str(&source)?;
-    if !config.socks5.ip().is_loopback() || !config.http_connect.ip().is_loopback() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "listeners must bind to loopback",
-        )
-        .into());
-    }
-    let router = Arc::new(Router::new(config.rules, config.default_action)?);
-    let socks = TcpListener::bind(config.socks5).await?;
-    let http = TcpListener::bind(config.http_connect).await?;
-    println!("AvenRoute {}", env!("CARGO_PKG_VERSION"));
-    println!("SOCKS5 {}", socks.local_addr()?);
-    println!("HTTP CONNECT {}", http.local_addr()?);
 
-    let slots = Arc::new(Semaphore::new(CONNECTION_LIMIT));
-    tokio::select! {
-        result = serve(socks, Inbound::Socks5, &router, &slots) => result?,
-        result = serve(http, Inbound::HttpConnect, &router, &slots) => result?,
-        result = tokio::signal::ctrl_c() => result?,
+    let cfg = config::load_config(config_path.as_deref(), &source)?;
+    for warning in &cfg.warnings {
+        eprintln!("[warn] {warning}");
     }
+
+    // Bind listeners first so we know exact local ports (for loopback protection & API reporting)
+    let socks_listener = match cfg.socks5 {
+        Some(addr) => Some(TcpListener::bind(addr).await?),
+        None => None,
+    };
+    let http_listener = match cfg.http_connect {
+        Some(addr) => Some(TcpListener::bind(addr).await?),
+        None => None,
+    };
+    let mixed_listener = match cfg.mixed {
+        Some(addr) => Some(TcpListener::bind(addr).await?),
+        None => None,
+    };
+    let api_listener = match cfg.external_controller {
+        Some(addr) => Some(TcpListener::bind(addr).await?),
+        None => None,
+    };
+
+    let mut blocked_local_ports = Vec::new();
+    let socks_port = if let Some(l) = &socks_listener {
+        let p = l.local_addr()?.port();
+        blocked_local_ports.push(p);
+        p
+    } else {
+        0
+    };
+    let http_port = if let Some(l) = &http_listener {
+        let p = l.local_addr()?.port();
+        blocked_local_ports.push(p);
+        p
+    } else {
+        0
+    };
+    let mixed_port = if let Some(l) = &mixed_listener {
+        let p = l.local_addr()?.port();
+        blocked_local_ports.push(p);
+        p
+    } else {
+        0
+    };
+    if let Some(l) = &api_listener {
+        blocked_local_ports.push(l.local_addr()?.port());
+    }
+
+    // Load providers (proxy-providers & rule-providers)
+    let providers = provider::load_all_providers(
+        &cfg.proxy_providers,
+        &cfg.rule_providers,
+        base_dir.as_deref(),
+    )
+    .await;
+    for warning in &providers.warnings {
+        eprintln!("[warn] {warning}");
+    }
+
+    let dns = Arc::new(DnsResolver::new(&cfg.dns));
+    let geoip = Arc::new(GeoIpDb::load(cfg.mmdb_path.as_deref(), base_dir.as_deref()));
+    if let Some(mmdb) = geoip.loaded_path() {
+        eprintln!("[info] loaded GeoIP database: {}", mmdb.display());
+    }
+
+    let global_target = if cfg
+        .proxy_groups
+        .iter()
+        .any(|g| g.name.eq_ignore_ascii_case("GLOBAL"))
+    {
+        "GLOBAL".to_owned()
+    } else if let Some(first_group) = cfg.proxy_groups.first() {
+        first_group.name.clone()
+    } else {
+        cfg.default_target.clone()
+    };
+
+    let outbounds = Arc::new(OutboundManager::new(
+        cfg.proxies,
+        &providers.proxy_sets,
+        cfg.proxy_groups,
+        Arc::clone(&dns),
+        blocked_local_ports,
+    ));
+    for warning in &outbounds.warnings {
+        eprintln!("[warn] {warning}");
+    }
+
+    let router = Arc::new(Router::new(
+        cfg.rules,
+        &providers.rule_sets,
+        cfg.default_target,
+        global_target,
+        cfg.mode,
+        Arc::clone(&outbounds),
+        geoip,
+    ));
+    for warning in &router.warnings {
+        eprintln!("[warn] {warning}");
+    }
+
+    let tracker = Arc::new(ConnectionTracker::new());
+    let auth: Arc<[AuthCredential]> = cfg.authentication.into();
+    let slots = Arc::new(Semaphore::new(cfg.max_connections));
+
+    println!("AvenRoute {}", env!("CARGO_PKG_VERSION"));
+    if let Some(l) = &socks_listener {
+        println!("SOCKS5 {}", l.local_addr()?);
+    }
+    if let Some(l) = &http_listener {
+        println!("HTTP CONNECT {}", l.local_addr()?);
+    }
+    if let Some(l) = &mixed_listener {
+        println!("MIXED {}", l.local_addr()?);
+    }
+    if let Some(l) = &api_listener {
+        println!("API {}", api::bind_info(l.local_addr()?));
+    }
+
+    // Periodic health checks for url-test / fallback groups
+    if let Some(interval) = outbounds.auto_check_interval() {
+        let mgr = Arc::clone(&outbounds);
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(interval);
+            loop {
+                ticker.tick().await;
+                mgr.refresh_auto_groups().await;
+            }
+        });
+    }
+
+    let mut servers = JoinSet::new();
+    if let Some(l) = socks_listener {
+        let r = Arc::clone(&router);
+        let s = Arc::clone(&slots);
+        let a = Arc::clone(&auth);
+        let t = Arc::clone(&tracker);
+        servers.spawn(async move { serve_inbound(l, Inbound::Socks5, r, s, a, t).await });
+    }
+    if let Some(l) = http_listener {
+        let r = Arc::clone(&router);
+        let s = Arc::clone(&slots);
+        let a = Arc::clone(&auth);
+        let t = Arc::clone(&tracker);
+        servers.spawn(async move { serve_inbound(l, Inbound::Http, r, s, a, t).await });
+    }
+    if let Some(l) = mixed_listener {
+        let r = Arc::clone(&router);
+        let s = Arc::clone(&slots);
+        let a = Arc::clone(&auth);
+        let t = Arc::clone(&tracker);
+        servers.spawn(async move { serve_inbound(l, Inbound::Mixed, r, s, a, t).await });
+    }
+    if let Some(l) = api_listener {
+        let state = Arc::new(ApiState {
+            router: Arc::clone(&router),
+            tracker: Arc::clone(&tracker),
+            secret: cfg.secret,
+            allow_lan: cfg.allow_lan,
+            mixed_port,
+            socks_port,
+            http_port,
+        });
+        servers.spawn(async move { api::serve(l, state).await });
+    }
+
+    tokio::select! {
+        res = servers.join_next() => {
+            if let Some(joined) = res {
+                joined??;
+            }
+        }
+        res = tokio::signal::ctrl_c() => {
+            res?;
+        }
+    }
+
     Ok(())
 }
 
-async fn serve(
+async fn serve_inbound(
     listener: TcpListener,
     inbound: Inbound,
-    router: &Arc<Router>,
-    slots: &Arc<Semaphore>,
+    router: Arc<Router>,
+    slots: Arc<Semaphore>,
+    auth: Arc<[AuthCredential]>,
+    tracker: Arc<ConnectionTracker>,
 ) -> io::Result<()> {
     loop {
         let (stream, _) = listener.accept().await?;
-        let Ok(permit) = Arc::clone(slots).try_acquire_owned() else {
+        let Ok(permit) = Arc::clone(&slots).try_acquire_owned() else {
+            eprintln!("[warn] max_connections limit reached; dropping incoming connection");
             continue;
         };
-        let router = Arc::clone(router);
+        let router = Arc::clone(&router);
+        let auth = Arc::clone(&auth);
+        let tracker = Arc::clone(&tracker);
         tokio::spawn(async move {
             let _permit = permit;
-            if let Err(error) = inbound::handle(stream, inbound, &router).await {
+            if let Err(error) = inbound::handle(stream, inbound, &router, &auth, &tracker).await {
                 eprintln!("Connection ended: {error}");
             }
         });

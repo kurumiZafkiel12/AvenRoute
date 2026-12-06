@@ -1,0 +1,539 @@
+pub mod direct;
+pub mod http;
+pub mod shadowsocks;
+pub mod socks5;
+pub mod tls;
+pub mod trojan;
+pub mod vless;
+
+use std::collections::{HashMap, HashSet};
+use std::io;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
+
+use serde_json::{Map, Value, json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::time::timeout;
+
+use crate::config::{ProxyConfig, ProxyGroupConfig};
+use crate::dns::DnsResolver;
+use crate::outbound::tls::BoxStream;
+use crate::route::Target;
+
+const MAX_GROUP_DEPTH: usize = 16;
+
+#[derive(Clone)]
+enum OutboundEntry {
+    Direct,
+    Reject,
+    Proxy(ProxyConfig),
+    Unsupported { kind: String },
+    Group(Arc<ProxyGroupState>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GroupKind {
+    Select,
+    UrlTest,
+    Fallback,
+    LoadBalance,
+}
+
+impl GroupKind {
+    fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "select" => Self::Select,
+            "url-test" => Self::UrlTest,
+            "fallback" => Self::Fallback,
+            "load-balance" => Self::LoadBalance,
+            _ => Self::Select,
+        }
+    }
+
+    fn clash_type(self) -> &'static str {
+        match self {
+            Self::Select => "Selector",
+            Self::UrlTest => "URLTest",
+            Self::Fallback => "Fallback",
+            Self::LoadBalance => "LoadBalance",
+        }
+    }
+}
+
+struct ProxyGroupState {
+    kind: GroupKind,
+    members: Vec<String>,
+    selected: RwLock<String>,
+    test_url: String,
+    interval: Duration,
+    rr_counter: AtomicUsize,
+}
+
+pub struct OutboundManager {
+    entries: HashMap<String, OutboundEntry>,
+    delays: RwLock<HashMap<String, u16>>,
+    dns: Arc<DnsResolver>,
+    blocked_local_ports: Vec<u16>,
+    pub warnings: Vec<String>,
+}
+
+impl OutboundManager {
+    pub fn new(
+        proxies: Vec<ProxyConfig>,
+        proxy_sets: &HashMap<String, Vec<ProxyConfig>>,
+        groups: Vec<ProxyGroupConfig>,
+        dns: Arc<DnsResolver>,
+        blocked_local_ports: Vec<u16>,
+    ) -> Self {
+        let mut entries: HashMap<String, OutboundEntry> = HashMap::new();
+        let mut warnings = Vec::new();
+
+        entries.insert("DIRECT".to_owned(), OutboundEntry::Direct);
+        entries.insert("REJECT".to_owned(), OutboundEntry::Reject);
+        entries.insert("PASS".to_owned(), OutboundEntry::Direct);
+
+        let mut register_proxy = |proxy: ProxyConfig| {
+            let ptype = proxy.proxy_type.trim().to_ascii_lowercase();
+            let supported = matches!(
+                ptype.as_str(),
+                "socks5" | "socks" | "http" | "https" | "ss" | "shadowsocks" | "trojan" | "vless"
+            );
+            if supported {
+                entries.insert(proxy.name.clone(), OutboundEntry::Proxy(proxy));
+            } else {
+                warnings.push(format!(
+                    "proxy `{}` uses unsupported protocol `{}`; kept as placeholder",
+                    proxy.name, proxy.proxy_type
+                ));
+                entries.insert(
+                    proxy.name.clone(),
+                    OutboundEntry::Unsupported {
+                        kind: proxy.proxy_type,
+                    },
+                );
+            }
+        };
+
+        for proxy in proxies {
+            register_proxy(proxy);
+        }
+        for set in proxy_sets.values() {
+            for proxy in set {
+                register_proxy(proxy.clone());
+            }
+        }
+
+        for group in groups {
+            let mut members = group.proxies.clone();
+            for provider_name in &group.use_providers {
+                if let Some(provider_proxies) = proxy_sets.get(provider_name) {
+                    for p in provider_proxies {
+                        if !members.contains(&p.name) {
+                            members.push(p.name.clone());
+                        }
+                    }
+                } else {
+                    warnings.push(format!(
+                        "proxy-group `{}` references unknown proxy-provider `{provider_name}`",
+                        group.name
+                    ));
+                }
+            }
+            if members.is_empty() {
+                members.push("DIRECT".to_owned());
+            }
+            let initial = members[0].clone();
+            let state = Arc::new(ProxyGroupState {
+                kind: GroupKind::parse(&group.group_type),
+                members,
+                selected: RwLock::new(initial),
+                test_url: group
+                    .url
+                    .unwrap_or_else(|| "http://www.gstatic.com/generate_204".to_owned()),
+                interval: Duration::from_secs(group.interval.unwrap_or(300).max(30)),
+                rr_counter: AtomicUsize::new(0),
+            });
+            entries.insert(group.name.clone(), OutboundEntry::Group(state));
+        }
+
+        Self {
+            entries,
+            delays: RwLock::new(HashMap::new()),
+            dns,
+            blocked_local_ports,
+            warnings,
+        }
+    }
+
+    pub fn dns(&self) -> &Arc<DnsResolver> {
+        &self.dns
+    }
+
+    pub fn resolve_leaf_name(&self, name: &str) -> String {
+        let mut current = name.to_owned();
+        let mut visited = HashSet::new();
+        for _ in 0..MAX_GROUP_DEPTH {
+            if !visited.insert(current.clone()) {
+                return "REJECT".to_owned();
+            }
+            match self.lookup_entry(&current) {
+                Some(OutboundEntry::Group(group)) => {
+                    current = match group.kind {
+                        GroupKind::LoadBalance => {
+                            let idx = group.rr_counter.fetch_add(1, Ordering::Relaxed)
+                                % group.members.len();
+                            group.members[idx].clone()
+                        }
+                        _ => group
+                            .selected
+                            .read()
+                            .map(|s| s.clone())
+                            .unwrap_or_else(|_| group.members[0].clone()),
+                    };
+                }
+                _ => return current,
+            }
+        }
+        "REJECT".to_owned()
+    }
+
+    #[allow(dead_code)]
+    pub fn is_direct(&self, name: &str) -> bool {
+        let leaf = self.resolve_leaf_name(name);
+        leaf.eq_ignore_ascii_case("DIRECT") || leaf.eq_ignore_ascii_case("PASS")
+    }
+
+    pub fn is_reject(&self, name: &str) -> bool {
+        let leaf = self.resolve_leaf_name(name);
+        leaf.eq_ignore_ascii_case("REJECT")
+    }
+
+    fn lookup_entry(&self, name: &str) -> Option<&OutboundEntry> {
+        self.entries.get(name).or_else(|| {
+            if name.eq_ignore_ascii_case("DIRECT") {
+                self.entries.get("DIRECT")
+            } else if name.eq_ignore_ascii_case("REJECT") {
+                self.entries.get("REJECT")
+            } else {
+                None
+            }
+        })
+    }
+
+    pub async fn connect(&self, name: &str, target: &Target) -> io::Result<BoxStream> {
+        let leaf_name = self.resolve_leaf_name(name);
+        let entry = self.lookup_entry(&leaf_name).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("unknown outbound target `{leaf_name}`"),
+            )
+        })?;
+
+        match entry {
+            OutboundEntry::Direct => {
+                direct::connect_direct(target, &self.dns, &self.blocked_local_ports).await
+            }
+            OutboundEntry::Reject => Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "rejected by routing rules",
+            )),
+            OutboundEntry::Unsupported { kind } => Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!("outbound `{leaf_name}` uses unsupported protocol `{kind}`"),
+            )),
+            OutboundEntry::Proxy(cfg) => self.connect_proxy(cfg, target).await,
+            OutboundEntry::Group(_) => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("proxy group cycle detected at `{leaf_name}`"),
+            )),
+        }
+    }
+
+    async fn connect_proxy(&self, cfg: &ProxyConfig, target: &Target) -> io::Result<BoxStream> {
+        let ptype = cfg.proxy_type.trim().to_ascii_lowercase();
+        match ptype.as_str() {
+            "socks5" | "socks" => {
+                socks5::connect_socks5(
+                    &cfg.server,
+                    cfg.port,
+                    cfg.username.as_deref(),
+                    cfg.password.as_deref(),
+                    target,
+                    &self.dns,
+                )
+                .await
+            }
+            "http" | "https" => {
+                let use_tls = cfg.tls.unwrap_or(ptype == "https");
+                http::connect_http(
+                    &cfg.server,
+                    cfg.port,
+                    cfg.username.as_deref(),
+                    cfg.password.as_deref(),
+                    use_tls,
+                    cfg.sni.as_deref(),
+                    cfg.skip_cert_verify,
+                    target,
+                    &self.dns,
+                )
+                .await
+            }
+            "ss" | "shadowsocks" => {
+                let cipher = cfg.cipher.as_deref().ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "SS proxy missing `cipher`")
+                })?;
+                let password = cfg.password.as_deref().ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "SS proxy missing `password`")
+                })?;
+                shadowsocks::connect_shadowsocks(
+                    &cfg.server,
+                    cfg.port,
+                    cipher,
+                    password,
+                    target,
+                    &self.dns,
+                )
+                .await
+            }
+            "trojan" => {
+                let password = cfg.password.as_deref().ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "Trojan proxy missing `password`")
+                })?;
+                trojan::connect_trojan(
+                    &cfg.server,
+                    cfg.port,
+                    password,
+                    cfg.sni.as_deref(),
+                    cfg.skip_cert_verify,
+                    &cfg.alpn,
+                    cfg.network.as_deref(),
+                    cfg.ws_opts.as_ref(),
+                    target,
+                    &self.dns,
+                )
+                .await
+            }
+            "vless" => {
+                let uuid = cfg.uuid.as_deref().ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "VLESS proxy missing `uuid`")
+                })?;
+                vless::connect_vless(
+                    &cfg.server,
+                    cfg.port,
+                    uuid,
+                    cfg.tls.unwrap_or(false),
+                    cfg.sni.as_deref(),
+                    cfg.skip_cert_verify,
+                    &cfg.alpn,
+                    cfg.network.as_deref(),
+                    cfg.ws_opts.as_ref(),
+                    target,
+                    &self.dns,
+                )
+                .await
+            }
+            other => Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!("unsupported proxy type `{other}`"),
+            )),
+        }
+    }
+
+    pub fn select_proxy(&self, group_name: &str, member_name: &str) -> io::Result<()> {
+        let Some(OutboundEntry::Group(group)) = self.entries.get(group_name) else {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("proxy group `{group_name}` not found"),
+            ));
+        };
+        if !group.members.iter().any(|m| m == member_name) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("`{member_name}` is not a member of `{group_name}`"),
+            ));
+        }
+        if let Ok(mut selected) = group.selected.write() {
+            *selected = member_name.to_owned();
+        }
+        Ok(())
+    }
+
+    pub async fn test_delay(
+        &self,
+        name: &str,
+        url: &str,
+        timeout_ms: u64,
+    ) -> io::Result<u16> {
+        let (host, port, path) = parse_http_url(url)?;
+        let target = Target::new(&host, port)?;
+        let deadline = Duration::from_millis(timeout_ms.clamp(200, 15_000));
+        let start = Instant::now();
+
+        let mut stream = timeout(deadline, self.connect(name, &target))
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "delay test connect timeout"))??;
+
+        let req = format!("HEAD {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+        timeout(deadline, stream.write_all(req.as_bytes()))
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "delay test write timeout"))??;
+
+        let mut buf = [0u8; 64];
+        let n = timeout(deadline, stream.read(&mut buf))
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "delay test read timeout"))??;
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "delay test got empty response",
+            ));
+        }
+
+        let elapsed = start.elapsed().as_millis().min(u128::from(u16::MAX)) as u16;
+        if let Ok(mut delays) = self.delays.write() {
+            delays.insert(name.to_owned(), elapsed);
+        }
+        Ok(elapsed)
+    }
+
+    pub async fn refresh_auto_groups(&self) {
+        let auto_groups: Vec<(String, Arc<ProxyGroupState>)> = self
+            .entries
+            .iter()
+            .filter_map(|(name, entry)| match entry {
+                OutboundEntry::Group(state)
+                    if matches!(state.kind, GroupKind::UrlTest | GroupKind::Fallback) =>
+                {
+                    Some((name.clone(), Arc::clone(state)))
+                }
+                _ => None,
+            })
+            .collect();
+
+        for (_group_name, group) in auto_groups {
+            let mut best: Option<(String, u16)> = None;
+            for member in &group.members {
+                if let Ok(delay) = self.test_delay(member, &group.test_url, 4000).await {
+                    match group.kind {
+                        GroupKind::Fallback => {
+                            best = Some((member.clone(), delay));
+                            break;
+                        }
+                        GroupKind::UrlTest => {
+                            if best.as_ref().is_none_or(|(_, d)| delay < *d) {
+                                best = Some((member.clone(), delay));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if let Some((winner, _)) = best
+                && let Ok(mut sel) = group.selected.write()
+            {
+                *sel = winner;
+            }
+        }
+    }
+
+    pub fn auto_check_interval(&self) -> Option<Duration> {
+        self.entries
+            .values()
+            .filter_map(|entry| match entry {
+                OutboundEntry::Group(state)
+                    if matches!(state.kind, GroupKind::UrlTest | GroupKind::Fallback) =>
+                {
+                    Some(state.interval)
+                }
+                _ => None,
+            })
+            .min()
+    }
+
+    pub fn snapshot_proxies(&self) -> Value {
+        let delays = self.delays.read().ok();
+        let mut map = Map::new();
+        for (name, entry) in &self.entries {
+            let delay_history = delays
+                .as_ref()
+                .and_then(|d| d.get(name))
+                .map(|&ms| vec![json!({ "delay": ms })])
+                .unwrap_or_default();
+
+            let obj = match entry {
+                OutboundEntry::Direct => json!({
+                    "name": name,
+                    "type": "Direct",
+                    "udp": true,
+                    "history": delay_history,
+                }),
+                OutboundEntry::Reject => json!({
+                    "name": name,
+                    "type": "Reject",
+                    "udp": true,
+                    "history": delay_history,
+                }),
+                OutboundEntry::Unsupported { kind } => json!({
+                    "name": name,
+                    "type": format!("Unsupported({kind})"),
+                    "udp": false,
+                    "history": delay_history,
+                }),
+                OutboundEntry::Proxy(cfg) => json!({
+                    "name": name,
+                    "type": cfg.proxy_type,
+                    "udp": cfg.udp.unwrap_or(false),
+                    "history": delay_history,
+                }),
+                OutboundEntry::Group(state) => {
+                    let now = state
+                        .selected
+                        .read()
+                        .map(|s| s.clone())
+                        .unwrap_or_default();
+                    json!({
+                        "name": name,
+                        "type": state.kind.clash_type(),
+                        "now": now,
+                        "all": state.members,
+                        "udp": true,
+                        "history": delay_history,
+                    })
+                }
+            };
+            map.insert(name.clone(), obj);
+        }
+        json!({ "proxies": map })
+    }
+
+    pub fn snapshot_proxy(&self, name: &str) -> Option<Value> {
+        let all = self.snapshot_proxies();
+        all.get("proxies")?.get(name).cloned()
+    }
+}
+
+fn parse_http_url(url: &str) -> io::Result<(String, u16, String)> {
+    let trimmed = url.trim();
+    let (default_port, rest) = if let Some(r) = trimmed.strip_prefix("http://") {
+        (80u16, r)
+    } else if let Some(r) = trimmed.strip_prefix("https://") {
+        (443u16, r)
+    } else {
+        (80u16, trimmed)
+    };
+    let (authority, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], rest[idx..].to_owned()),
+        None => (rest, "/".to_owned()),
+    };
+    let (host, port) = if let Some((h, p)) = authority.rsplit_once(':') {
+        let port = p.parse::<u16>().unwrap_or(default_port);
+        (h.to_owned(), port)
+    } else {
+        (authority.to_owned(), default_port)
+    };
+    if host.is_empty() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "empty test URL host"));
+    }
+    Ok((host, port, path))
+}
