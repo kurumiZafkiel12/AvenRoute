@@ -184,7 +184,16 @@ pub async fn connect_hysteria2(
     dns: &DnsResolver,
 ) -> io::Result<BoxStream> {
     let actual_port = pick_hy2_port(port, ports);
-    let pool_key = format!("{server}:{actual_port}:{}", sni.unwrap_or(server));
+    let mut pw_hash = Blake2b256::new();
+    pw_hash.update(password.as_bytes());
+    let pw_fp: [u8; 32] = pw_hash.finalize().into();
+    let pool_key = format!(
+        "{server}:{actual_port}:{}:{}:{}:{:02x?}",
+        sni.unwrap_or(server),
+        skip_cert_verify,
+        alpn.join(","),
+        &pw_fp[..8],
+    );
 
     // Try reusing an existing authenticated QUIC connection from the pool
     let cached = hy2_pool()

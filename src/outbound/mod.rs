@@ -164,9 +164,12 @@ impl OutboundManager {
                 }
             }
             if members.is_empty() {
-                members.push("DIRECT".to_owned());
+                warnings.push(format!(
+                    "proxy-group `{}` has no valid proxies; marked unavailable (will not fall back to DIRECT)",
+                    group.name
+                ));
             }
-            let initial = members[0].clone();
+            let initial = members.first().cloned().unwrap_or_default();
             let state = Arc::new(ProxyGroupState {
                 kind: GroupKind::parse(&group.group_type),
                 members,
@@ -203,6 +206,9 @@ impl OutboundManager {
             }
             match self.lookup_entry(&current) {
                 Some(OutboundEntry::Group(group)) => {
+                    if group.members.is_empty() {
+                        return "REJECT".to_owned();
+                    }
                     current = match group.kind {
                         GroupKind::LoadBalance => {
                             let idx = group.rr_counter.fetch_add(1, Ordering::Relaxed)
@@ -212,8 +218,10 @@ impl OutboundManager {
                         _ => group
                             .selected
                             .read()
+                            .ok()
+                            .filter(|s| !s.is_empty())
                             .map(|s| s.clone())
-                            .unwrap_or_else(|_| group.members[0].clone()),
+                            .unwrap_or_else(|| group.members[0].clone()),
                     };
                 }
                 _ => return current,
@@ -534,30 +542,43 @@ impl OutboundManager {
         url: &str,
         timeout_ms: u64,
     ) -> io::Result<u16> {
-        let (host, port, path) = parse_http_url(url)?;
+        let (use_tls, host, port, path) = parse_http_url(url)?;
         let target = Target::new(&host, port)?;
         let deadline = Duration::from_millis(timeout_ms.clamp(200, 15_000));
         let start = Instant::now();
 
-        let mut stream = timeout(deadline, self.connect(name, &target))
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "delay test connect timeout"))??;
+        let probe = async {
+            let mut stream = self.connect(name, &target).await?;
+            if use_tls {
+                stream = tls::wrap_tls(stream, &host, false, &[]).await?;
+            }
 
-        let req = format!("HEAD {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
-        timeout(deadline, stream.write_all(req.as_bytes()))
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "delay test write timeout"))??;
+            let host_header = if (use_tls && port == 443) || (!use_tls && port == 80) {
+                host.clone()
+            } else {
+                format!("{host}:{port}")
+            };
+            let req = format!(
+                "HEAD {path} HTTP/1.1\r\nHost: {host_header}\r\nUser-Agent: AvenRoute/0.1.1\r\nConnection: close\r\n\r\n"
+            );
+            stream.write_all(req.as_bytes()).await?;
+            stream.flush().await?;
 
-        let mut buf = [0u8; 64];
-        let n = timeout(deadline, stream.read(&mut buf))
+            let mut buf = [0u8; 256];
+            let n = stream.read(&mut buf).await?;
+            if n == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "empty response from probe target",
+                ));
+            }
+            validate_http_probe_status(&buf[..n])?;
+            Ok(())
+        };
+
+        timeout(deadline, probe)
             .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "delay test read timeout"))??;
-        if n == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "delay test got empty response",
-            ));
-        }
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "delay test timeout"))??;
 
         let elapsed = start.elapsed().as_millis().min(u128::from(u16::MAX)) as u16;
         if let Ok(mut delays) = self.delays.write() {
@@ -682,14 +703,46 @@ impl OutboundManager {
     }
 }
 
-fn parse_http_url(url: &str) -> io::Result<(String, u16, String)> {
+fn validate_http_probe_status(raw: &[u8]) -> io::Result<u16> {
+    let text = std::str::from_utf8(raw).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "non-HTTP binary response from probe target",
+        )
+    })?;
+    let first_line = text.lines().next().unwrap_or("");
+    let mut parts = first_line.split_whitespace();
+    let proto = parts.next().unwrap_or("");
+    let code_str = parts.next().unwrap_or("");
+    if !proto.starts_with("HTTP/") {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "non-HTTP response from probe target",
+        ));
+    }
+    let code: u16 = code_str.parse().map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid HTTP status `{code_str}`"),
+        )
+    })?;
+    if !(200..400).contains(&code) {
+        return Err(io::Error::new(
+            io::ErrorKind::Other,
+            format!("unexpected HTTP status {code}"),
+        ));
+    }
+    Ok(code)
+}
+
+fn parse_http_url(url: &str) -> io::Result<(bool, String, u16, String)> {
     let trimmed = url.trim();
-    let (default_port, rest) = if let Some(r) = trimmed.strip_prefix("http://") {
-        (80u16, r)
-    } else if let Some(r) = trimmed.strip_prefix("https://") {
-        (443u16, r)
+    let (use_tls, default_port, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
+        (true, 443u16, r)
+    } else if let Some(r) = trimmed.strip_prefix("http://") {
+        (false, 80u16, r)
     } else {
-        (80u16, trimmed)
+        (false, 80u16, trimmed)
     };
     let (authority, path) = match rest.find('/') {
         Some(idx) => (&rest[..idx], rest[idx..].to_owned()),
@@ -702,7 +755,40 @@ fn parse_http_url(url: &str) -> io::Result<(String, u16, String)> {
         (authority.to_owned(), default_port)
     };
     if host.is_empty() {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "empty test URL host"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "empty test URL host",
+        ));
     }
-    Ok((host, port, path))
+    Ok((use_tls, host, port, path))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn probe_status_rejects_503_and_non_http() {
+        assert_eq!(
+            validate_http_probe_status(b"HTTP/1.1 204 No Content\r\n\r\n").unwrap(),
+            204
+        );
+        assert_eq!(
+            validate_http_probe_status(b"HTTP/1.1 200 OK\r\n\r\n").unwrap(),
+            200
+        );
+        assert!(validate_http_probe_status(b"HTTP/1.1 503 Service Unavailable\r\n\r\n").is_err());
+        assert!(validate_http_probe_status(b"NOT_HTTP_GARBAGE").is_err());
+        assert!(validate_http_probe_status(b"\xff\xfe\xfd").is_err());
+    }
+
+    #[test]
+    fn parse_http_url_detects_https_scheme() {
+        let (tls, host, port, path) =
+            parse_http_url("https://cp.cloudflare.com/generate_204").unwrap();
+        assert!(tls);
+        assert_eq!(host, "cp.cloudflare.com");
+        assert_eq!(port, 443);
+        assert_eq!(path, "/generate_204");
+    }
 }

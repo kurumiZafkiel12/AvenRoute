@@ -11,12 +11,6 @@ use crate::config::{ProxyConfig, ProxyProviderConfig, RawRule, RuleProviderConfi
 const PROVIDER_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Deserialize)]
-struct ProxyProviderPayload {
-    #[serde(default)]
-    proxies: Vec<ProxyConfig>,
-}
-
-#[derive(Deserialize)]
 struct RuleProviderPayload {
     #[serde(default)]
     payload: Vec<String>,
@@ -35,7 +29,7 @@ pub async fn load_all_providers(
 ) -> LoadedProviders {
     let client = reqwest::Client::builder()
         .timeout(PROVIDER_TIMEOUT)
-        .user_agent("AvenRoute/0.1.0 (Mihomo/sing-box compatible)")
+        .user_agent("AvenRoute/0.1.1 (Mihomo/sing-box compatible)")
         .build()
         .unwrap_or_else(|_| reqwest::Client::new());
 
@@ -152,18 +146,38 @@ fn resolve_path(raw: &str, base_dir: Option<&Path>) -> PathBuf {
 }
 
 fn parse_proxy_provider(content: &str, filter: Option<&str>) -> io::Result<Vec<ProxyConfig>> {
-    let mut proxies = if let Ok(payload) = serde_yaml::from_str::<ProxyProviderPayload>(content)
-        && !payload.proxies.is_empty()
+    let content = content.strip_prefix('\u{feff}').unwrap_or(content);
+    let doc: serde_yaml::Value = serde_yaml::from_str(content).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid proxy-provider YAML: {e}"),
+        )
+    })?;
+
+    let raw_items: Vec<serde_yaml::Value> = if let Some(seq) = doc
+        .as_mapping()
+        .and_then(|m| m.get(serde_yaml::Value::String("proxies".into())))
+        .and_then(serde_yaml::Value::as_sequence)
     {
-        payload.proxies
-    } else if let Ok(list) = serde_yaml::from_str::<Vec<ProxyConfig>>(content) {
-        list
+        seq.clone()
+    } else if let Some(seq) = doc.as_sequence() {
+        seq.clone()
     } else {
+        Vec::new()
+    };
+
+    let mut proxies = Vec::with_capacity(raw_items.len());
+    for item in raw_items {
+        if let Ok(p) = serde_yaml::from_value::<ProxyConfig>(item) {
+            proxies.push(p);
+        }
+    }
+    if proxies.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "expected YAML with `proxies:` or list of proxy objects",
         ));
-    };
+    }
 
     if let Some(filter) = filter.filter(|f| !f.trim().is_empty()) {
         let keywords: Vec<String> = filter

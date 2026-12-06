@@ -112,8 +112,8 @@ pub async fn start_tun(cfg: TunConfig, router: Arc<Router>) -> io::Result<()> {
             )
         })?;
 
-    // Configure virtual interface IP (198.18.0.1/16)
-    let _ = Command::new("netsh")
+    // Configure virtual interface IP (198.18.0.1/16) and verify exit status
+    let ip_status = Command::new("netsh")
         .args([
             "interface",
             "ip",
@@ -124,7 +124,19 @@ pub async fn start_tun(cfg: TunConfig, router: Arc<Router>) -> io::Result<()> {
             "198.18.0.1",
             "255.255.0.0",
         ])
-        .status();
+        .status()
+        .map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::Other,
+                format!("failed to run netsh to configure TUN IP: {e}"),
+            )
+        })?;
+    if !ip_status.success() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("netsh failed to assign IP to Wintun adapter `{dev_name}` (exit {ip_status})"),
+        ));
+    }
 
     let session = Arc::new(
         adapter

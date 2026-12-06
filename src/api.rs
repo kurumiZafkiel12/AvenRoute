@@ -78,10 +78,18 @@ async fn handle_client(mut stream: TcpStream, state: Arc<ApiState>) -> io::Resul
 
     let method = req.method.unwrap_or("GET").to_owned();
     let full_path = req.path.unwrap_or("/").to_owned();
+    let origin = req
+        .headers
+        .iter()
+        .find(|h| h.name.eq_ignore_ascii_case("Origin"))
+        .and_then(|h| std::str::from_utf8(h.value).ok())
+        .map(str::trim)
+        .filter(|o| is_loopback_origin(o))
+        .map(str::to_owned);
 
-    // CORS preflight
+    // CORS preflight (only reflect loopback origins)
     if method == "OPTIONS" {
-        return write_empty(&mut stream, 204).await;
+        return write_empty_cors(&mut stream, 204, origin.as_deref()).await;
     }
 
     // Secret authentication
@@ -371,15 +379,22 @@ fn url_decode(input: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+fn is_loopback_origin(origin: &str) -> bool {
+    let lower = origin.to_ascii_lowercase();
+    lower.starts_with("http://127.0.0.1")
+        || lower.starts_with("http://localhost")
+        || lower.starts_with("http://[::1]")
+        || lower.starts_with("https://127.0.0.1")
+        || lower.starts_with("https://localhost")
+        || lower.starts_with("https://[::1]")
+}
+
 async fn write_json(stream: &mut TcpStream, status: u16, value: &Value) -> io::Result<()> {
     let body = serde_json::to_vec(value).unwrap_or_else(|_| b"{}".to_vec());
     let reason = status_reason(status);
     let head = format!(
         "HTTP/1.1 {status} {reason}\r\n\
          Content-Type: application/json; charset=utf-8\r\n\
-         Access-Control-Allow-Origin: *\r\n\
-         Access-Control-Allow-Methods: GET, POST, PUT, PATCH, DELETE, OPTIONS\r\n\
-         Access-Control-Allow-Headers: Content-Type, Authorization\r\n\
          Content-Length: {}\r\n\
          Connection: close\r\n\r\n",
         body.len()
@@ -389,12 +404,26 @@ async fn write_json(stream: &mut TcpStream, status: u16, value: &Value) -> io::R
 }
 
 async fn write_empty(stream: &mut TcpStream, status: u16) -> io::Result<()> {
+    write_empty_cors(stream, status, None).await
+}
+
+async fn write_empty_cors(
+    stream: &mut TcpStream,
+    status: u16,
+    allow_origin: Option<&str>,
+) -> io::Result<()> {
     let reason = status_reason(status);
+    let cors = match allow_origin {
+        Some(origin) => format!(
+            "Access-Control-Allow-Origin: {origin}\r\n\
+             Access-Control-Allow-Methods: GET, POST, PUT, PATCH, DELETE, OPTIONS\r\n\
+             Access-Control-Allow-Headers: Content-Type, Authorization\r\n"
+        ),
+        None => String::new(),
+    };
     let head = format!(
         "HTTP/1.1 {status} {reason}\r\n\
-         Access-Control-Allow-Origin: *\r\n\
-         Access-Control-Allow-Methods: GET, POST, PUT, PATCH, DELETE, OPTIONS\r\n\
-         Access-Control-Allow-Headers: Content-Type, Authorization\r\n\
+         {cors}\
          Content-Length: 0\r\n\
          Connection: close\r\n\r\n"
     );

@@ -42,16 +42,23 @@ pub struct ConnectionTracker {
     upload_total: AtomicU64,
     download_total: AtomicU64,
     active: RwLock<HashMap<u64, ActiveConn>>,
+    cancel_tx: tokio::sync::watch::Sender<u64>,
 }
 
 impl ConnectionTracker {
     pub fn new() -> Self {
+        let (cancel_tx, _) = tokio::sync::watch::channel(0u64);
         Self {
             next_id: AtomicU64::new(1),
             upload_total: AtomicU64::new(0),
             download_total: AtomicU64::new(0),
             active: RwLock::new(HashMap::new()),
+            cancel_tx,
         }
+    }
+
+    fn subscribe_cancel(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.cancel_tx.subscribe()
     }
 
     fn register(&self, target: &Target, outbound: &str, network: &'static str) -> u64 {
@@ -83,6 +90,8 @@ impl ConnectionTracker {
         if let Ok(mut map) = self.active.write() {
             map.clear();
         }
+        let next = self.cancel_tx.borrow().wrapping_add(1);
+        let _ = self.cancel_tx.send(next);
     }
 
     pub fn snapshot(&self) -> Value {
@@ -212,7 +221,11 @@ async fn handle_socks5(
             reply_socks5(client, 0, local_bind).await?;
 
             let conn_id = tracker.register(&target, &outbound_name, "tcp");
-            let copy_res = copy_bidirectional(client, &mut upstream).await;
+            let mut cancel_rx = tracker.subscribe_cancel();
+            let copy_res = tokio::select! {
+                res = copy_bidirectional(client, &mut upstream) => res,
+                _ = cancel_rx.changed() => Ok((0, 0)),
+            };
             let (up, down) = copy_res.as_ref().copied().unwrap_or((0, 0));
             tracker.unregister(conn_id, up, down);
             copy_res.map(|_| ())
@@ -535,7 +548,11 @@ async fn handle_http(
             reply_http(client, 200).await?;
 
             let conn_id = tracker.register(&target, &outbound_name, "tcp");
-            let copy_res = copy_bidirectional(client, &mut upstream).await;
+            let mut cancel_rx = tracker.subscribe_cancel();
+            let copy_res = tokio::select! {
+                res = copy_bidirectional(client, &mut upstream) => res,
+                _ = cancel_rx.changed() => Ok((0, 0)),
+            };
             let (up, down) = copy_res.as_ref().copied().unwrap_or((0, 0));
             tracker.unregister(conn_id, up, down);
             copy_res.map(|_| ())
@@ -562,7 +579,11 @@ async fn handle_http(
             upstream.write_all(&rewritten_head).await?;
 
             let conn_id = tracker.register(&target, &outbound_name, "tcp");
-            let copy_res = copy_bidirectional(client, &mut upstream).await;
+            let mut cancel_rx = tracker.subscribe_cancel();
+            let copy_res = tokio::select! {
+                res = copy_bidirectional(client, &mut upstream) => res,
+                _ = cancel_rx.changed() => Ok((0, 0)),
+            };
             let (up, down) = copy_res.as_ref().copied().unwrap_or((0, 0));
             tracker.unregister(conn_id, up, down);
             copy_res.map(|_| ())

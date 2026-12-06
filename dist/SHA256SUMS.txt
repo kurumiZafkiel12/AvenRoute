@@ -1,1 +1,1 @@
-1eab93095aeeaca7217d64a97b80b98fecb5890b58be510fe0e42a5e072e8cf2  avenroute-0.1.0-windows-x86_64.zip
+c505fd7c0afa9459307c1fc78e061c593b5e0cec1e106c5944ba94d7b1cd805e  avenroute-0.1.1-windows-x86_64.zip

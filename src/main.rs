@@ -191,14 +191,17 @@ async fn main() -> Result<(), Box<dyn Error>> {
         println!("API {}", api::bind_info(l.local_addr()?));
     }
 
-    // Periodic health checks for url-test / fallback groups
+    // Periodic health checks for url-test / fallback groups (reads latest hot-reloaded router)
     if let Some(interval) = outbounds.auto_check_interval() {
-        let mgr = Arc::clone(&outbounds);
+        let shared = Arc::clone(&shared_router);
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(interval);
             loop {
                 ticker.tick().await;
-                mgr.refresh_auto_groups().await;
+                let current_outbounds = shared.read().ok().map(|r| Arc::clone(r.outbounds()));
+                if let Some(mgr) = current_outbounds {
+                    mgr.refresh_auto_groups().await;
+                }
             }
         });
     }
