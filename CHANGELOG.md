@@ -1,10 +1,19 @@
 # Changelog
 
+## 0.0.3
+
+- Add 100% pure-Rust `vmess` AEAD outbound (`auto` / `aes-128-gcm` / `chacha20-poly1305` / `none`, TCP / TLS / WS / gRPC).
+- Add pure-Rust `h2` Gun gRPC transport (`network: grpc` + `grpc-opts`) for VLESS, Trojan, and VMess.
+- Add pure-Rust XTLS Reality TLS 1.3 client (`reality-opts`: `public-key`, `short-id`) for VLESS.
+- Add pure-Rust QUIC (`quinn`) outbounds for `hysteria2` (HTTP/3 `/auth` + `0x401` TCP framing) and `tuic` v5 (TLS keying material auth + Connect).
+- Add pure-Rust userspace `wireguard` outbound (Noise_IKpsk2 + `smoltcp` IP/TCP stack, no kernel driver required, supports WARP `reserved`).
+- Update Mihomo YAML example configuration and expand unit test suite to 14 tests.
+
 ## 0.0.2
 
 - Add tolerant Mihomo/Clash YAML configuration import (`.yaml`/`.yml` and `-f` flag) while preserving legacy TOML compatibility.
 - Add `mixed-port` auto-detection, plain HTTP proxy forwarding, `allow-lan` / `bind-address`, SOCKS5/HTTP authentication, configurable `max-connections`, and SOCKS5 `UDP ASSOCIATE` relay.
-- Add `OutboundManager` with pure-Rust `socks5`, `http`/`https`, `shadowsocks` (AEAD), `vmess` (AEAD + TLS/WS/gRPC), `trojan` (TLS/WS/gRPC), `vless` (TCP/TLS/Reality + WS/gRPC), `hysteria2` (QUIC), `tuic` (v5 QUIC), and `wireguard` (Noise_IKpsk2 + `smoltcp` userspace TCP) outbounds.
+- Add `OutboundManager` with `socks5`, `http`/`https`, `shadowsocks` (AEAD), `trojan` (TLS/WS), and `vless` (TCP/TLS/WS) outbounds.
 - Add `proxy-groups` (`select`, `url-test`, `fallback`, `load-balance`), nested group cycle protection, and periodic health checks.
 - Upgrade routing engine with O(1) exact-domain maps and reversed-label suffix trie, supporting `DOMAIN`, `DOMAIN-SUFFIX`, `DOMAIN-KEYWORD`, `IP-CIDR`/`IP-CIDR6` (`no-resolve`), `DST-PORT`, `GEOIP` (`Country.mmdb`), `RULE-SET`, `MATCH`, and `rule`/`global`/`direct` modes.
 - Add `proxy-providers` and `rule-providers` (`file` and `http` with cache fallback).

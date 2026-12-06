@@ -1,4 +1,4 @@
-# AvenRoute 0.0.2 Mihomo-compatible YAML example (pure Rust core)
+# AvenRoute 0.0.3 Mihomo-compatible YAML example (pure Rust core)
 mixed-port: 7890
 allow-lan: false
 mode: rule

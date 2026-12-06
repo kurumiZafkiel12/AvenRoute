@@ -26,7 +26,7 @@ cargo run -- avenroute.example.toml
 
 With no arguments, AvenRoute starts with the built-in example TOML configuration.
 
-## Features (v0.0.2)
+## Features (v0.0.3)
 
 ### Inbound
 - **Mixed Port (`mixed-port`)**: auto-detects SOCKS5 (`0x05`) and HTTP on a single port.
