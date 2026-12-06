@@ -97,7 +97,7 @@ pub enum RawRule {
 #[allow(dead_code)]
 #[derive(Debug, Clone, Deserialize, Default)]
 pub struct DnsConfig {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub enable: bool,
     #[serde(default)]
     pub listen: Option<String>,
@@ -105,13 +105,13 @@ pub struct DnsConfig {
     pub enhanced_mode: Option<String>,
     #[serde(default, rename = "fake-ip-range")]
     pub fake_ip_range: Option<String>,
-    #[serde(default, rename = "fake-ip-filter")]
+    #[serde(default, rename = "fake-ip-filter", deserialize_with = "deserialize_null_default")]
     pub fake_ip_filter: Vec<String>,
-    #[serde(default, rename = "default-nameserver")]
+    #[serde(default, rename = "default-nameserver", deserialize_with = "deserialize_null_default")]
     pub default_nameserver: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub nameserver: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub fallback: Vec<String>,
 }
 
@@ -120,7 +120,7 @@ pub struct DnsConfig {
 pub struct WsOpts {
     #[serde(default)]
     pub path: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_string_map")]
     pub headers: HashMap<String, String>,
 }
 
@@ -162,9 +162,9 @@ pub struct ProxyConfig {
     pub tls: Option<bool>,
     #[serde(default, alias = "servername")]
     pub sni: Option<String>,
-    #[serde(default, rename = "skip-cert-verify")]
+    #[serde(default, rename = "skip-cert-verify", deserialize_with = "deserialize_null_default")]
     pub skip_cert_verify: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_string_or_vec")]
     pub alpn: Vec<String>,
     #[serde(default)]
     pub network: Option<String>,
@@ -180,12 +180,12 @@ pub struct ProxyConfig {
     pub flow: Option<String>,
     #[serde(default, rename = "client-fingerprint")]
     pub client_fingerprint: Option<String>,
-    #[serde(default, rename = "alterId")]
+    #[serde(default, rename = "alterId", deserialize_with = "deserialize_port_opt")]
     pub alter_id: Option<u16>,
     // Hysteria2 / TUIC fields
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opt_string_flex")]
     pub up: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opt_string_flex")]
     pub down: Option<String>,
     #[serde(default)]
     pub obfs: Option<String>,
@@ -204,7 +204,7 @@ pub struct ProxyConfig {
     pub public_key: Option<String>,
     #[serde(default, rename = "pre-shared-key")]
     pub pre_shared_key: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_port_opt")]
     pub mtu: Option<u16>,
     #[serde(default)]
     pub reserved: Option<Vec<u8>>,
@@ -218,15 +218,15 @@ pub struct ProxyGroupConfig {
     pub name: String,
     #[serde(rename = "type")]
     pub group_type: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub proxies: Vec<String>,
-    #[serde(default, rename = "use")]
+    #[serde(default, rename = "use", deserialize_with = "deserialize_null_default")]
     pub use_providers: Vec<String>,
     #[serde(default)]
     pub url: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_u64_opt")]
     pub interval: Option<u64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_u64_opt")]
     pub tolerance: Option<u64>,
     #[serde(flatten)]
     pub extra: HashMap<String, serde_yaml::Value>,
@@ -335,6 +335,80 @@ where
     Ok(deserialize_port_opt(deserializer)?.unwrap_or(0))
 }
 
+fn deserialize_u64_opt<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val: Option<serde_yaml::Value> = Option::deserialize(deserializer)?;
+    match val {
+        None | Some(serde_yaml::Value::Null) => Ok(None),
+        Some(serde_yaml::Value::Number(n)) => Ok(n.as_u64()),
+        Some(serde_yaml::Value::String(s)) => Ok(s.trim().parse::<u64>().ok()),
+        _ => Ok(None),
+    }
+}
+
+fn deserialize_opt_string_flex<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val: Option<serde_yaml::Value> = Option::deserialize(deserializer)?;
+    match val {
+        None | Some(serde_yaml::Value::Null) => Ok(None),
+        Some(serde_yaml::Value::String(s)) => Ok(Some(s)),
+        Some(serde_yaml::Value::Number(n)) => Ok(Some(n.to_string())),
+        Some(serde_yaml::Value::Bool(b)) => Ok(Some(b.to_string())),
+        _ => Ok(None),
+    }
+}
+
+fn deserialize_string_or_vec<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val: Option<serde_yaml::Value> = Option::deserialize(deserializer)?;
+    match val {
+        None | Some(serde_yaml::Value::Null) => Ok(Vec::new()),
+        Some(serde_yaml::Value::String(s)) => Ok(vec![s]),
+        Some(serde_yaml::Value::Sequence(seq)) => Ok(seq
+            .into_iter()
+            .filter_map(|v| match v {
+                serde_yaml::Value::String(s) => Some(s),
+                serde_yaml::Value::Number(n) => Some(n.to_string()),
+                _ => None,
+            })
+            .collect()),
+        _ => Ok(Vec::new()),
+    }
+}
+
+fn deserialize_string_map<'de, D>(deserializer: D) -> Result<HashMap<String, String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val: Option<serde_yaml::Value> = Option::deserialize(deserializer)?;
+    let mut out = HashMap::new();
+    if let Some(serde_yaml::Value::Mapping(map)) = val {
+        for (k, v) in map {
+            if let Some(ks) = k.as_str() {
+                let vs = match v {
+                    serde_yaml::Value::String(s) => s,
+                    serde_yaml::Value::Number(n) => n.to_string(),
+                    serde_yaml::Value::Bool(b) => b.to_string(),
+                    serde_yaml::Value::Sequence(seq) => seq
+                        .into_iter()
+                        .filter_map(|x| x.as_str().map(str::to_owned))
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    _ => continue,
+                };
+                out.insert(ks.to_owned(), vs);
+            }
+        }
+    }
+    Ok(out)
+}
+
 #[derive(Deserialize, Default)]
 struct MihomoYamlConfig {
     #[serde(default, deserialize_with = "deserialize_port_opt")]
@@ -366,13 +440,13 @@ struct MihomoYamlConfig {
     #[serde(default, deserialize_with = "deserialize_null_default")]
     tun: TunConfig,
     #[serde(default, deserialize_with = "deserialize_null_default")]
-    proxies: Vec<ProxyConfig>,
+    proxies: Vec<serde_yaml::Value>,
     #[serde(default, rename = "proxy-groups", deserialize_with = "deserialize_null_default")]
-    proxy_groups: Vec<ProxyGroupConfig>,
+    proxy_groups: Vec<serde_yaml::Value>,
     #[serde(default, rename = "proxy-providers", deserialize_with = "deserialize_null_default")]
-    proxy_providers: BTreeMap<String, ProxyProviderConfig>,
+    proxy_providers: BTreeMap<String, serde_yaml::Value>,
     #[serde(default, rename = "rule-providers", deserialize_with = "deserialize_null_default")]
-    rule_providers: BTreeMap<String, RuleProviderConfig>,
+    rule_providers: BTreeMap<String, serde_yaml::Value>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     rules: Vec<String>,
     #[serde(flatten)]
@@ -535,6 +609,39 @@ fn parse_mihomo_yaml(content: &str) -> io::Result<AppConfig> {
         }
     }
 
+    let mut proxies = Vec::new();
+    for (idx, item) in yaml.proxies.into_iter().enumerate() {
+        match serde_yaml::from_value::<ProxyConfig>(item) {
+            Ok(p) => proxies.push(p),
+            Err(err) => warnings.push(format!("skipped malformed proxy #{}: {err}", idx + 1)),
+        }
+    }
+    let mut proxy_groups = Vec::new();
+    for (idx, item) in yaml.proxy_groups.into_iter().enumerate() {
+        match serde_yaml::from_value::<ProxyGroupConfig>(item) {
+            Ok(g) => proxy_groups.push(g),
+            Err(err) => warnings.push(format!("skipped malformed proxy-group #{}: {err}", idx + 1)),
+        }
+    }
+    let mut proxy_providers = BTreeMap::new();
+    for (name, item) in yaml.proxy_providers {
+        match serde_yaml::from_value::<ProxyProviderConfig>(item) {
+            Ok(p) => {
+                proxy_providers.insert(name, p);
+            }
+            Err(err) => warnings.push(format!("skipped malformed proxy-provider `{name}`: {err}")),
+        }
+    }
+    let mut rule_providers = BTreeMap::new();
+    for (name, item) in yaml.rule_providers {
+        match serde_yaml::from_value::<RuleProviderConfig>(item) {
+            Ok(r) => {
+                rule_providers.insert(name, r);
+            }
+            Err(err) => warnings.push(format!("skipped malformed rule-provider `{name}`: {err}")),
+        }
+    }
+
     let rules = yaml.rules.into_iter().map(RawRule::Mihomo).collect();
 
     Ok(AppConfig {
@@ -551,10 +658,10 @@ fn parse_mihomo_yaml(content: &str) -> io::Result<AppConfig> {
         mmdb_path: yaml.mmdb_path,
         dns: yaml.dns,
         tun: yaml.tun,
-        proxies: yaml.proxies,
-        proxy_groups: yaml.proxy_groups,
-        proxy_providers: yaml.proxy_providers,
-        rule_providers: yaml.rule_providers,
+        proxies,
+        proxy_groups,
+        proxy_providers,
+        rule_providers,
         rules,
         default_target: "DIRECT".to_owned(),
         warnings,

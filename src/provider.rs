@@ -35,7 +35,7 @@ pub async fn load_all_providers(
 ) -> LoadedProviders {
     let client = reqwest::Client::builder()
         .timeout(PROVIDER_TIMEOUT)
-        .user_agent("AvenRoute/0.0.4 (Mihomo compatible)")
+        .user_agent("AvenRoute/0.0.5 (Mihomo compatible)")
         .build()
         .unwrap_or_else(|_| reqwest::Client::new());
 

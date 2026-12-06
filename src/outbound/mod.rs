@@ -79,6 +79,7 @@ struct ProxyGroupState {
 
 pub struct OutboundManager {
     entries: HashMap<String, OutboundEntry>,
+    group_order: Vec<String>,
     delays: RwLock<HashMap<String, u16>>,
     dns: Arc<DnsResolver>,
     blocked_local_ports: Vec<u16>,
@@ -144,7 +145,9 @@ impl OutboundManager {
             }
         }
 
+        let mut group_order = Vec::new();
         for group in groups {
+            group_order.push(group.name.clone());
             let mut members = group.proxies.clone();
             for provider_name in &group.use_providers {
                 if let Some(provider_proxies) = proxy_sets.get(provider_name) {
@@ -179,6 +182,7 @@ impl OutboundManager {
 
         Self {
             entries,
+            group_order,
             delays: RwLock::new(HashMap::new()),
             dns,
             blocked_local_ports,
@@ -646,7 +650,7 @@ impl OutboundManager {
             };
             map.insert(name.clone(), obj);
         }
-        json!({ "proxies": map })
+        json!({ "proxies": map, "groupOrder": self.group_order })
     }
 
     pub fn snapshot_proxy(&self, name: &str) -> Option<Value> {
