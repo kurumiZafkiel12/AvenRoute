@@ -364,18 +364,35 @@ async fn handle_socks5_udp(
                     if router.outbounds().is_reject(&outbound) {
                         continue;
                     }
-                    // Direct UDP relay
-                    let dest_addrs = match effective_target.ip() {
-                        Some(ip) => vec![SocketAddr::new(ip, effective_target.port())],
-                        None => router
-                            .outbounds()
-                            .dns()
-                            .resolve(&effective_target.dns_name(), effective_target.port())
-                            .await
-                            .unwrap_or_default(),
-                    };
-                    if let Some(dest) = dest_addrs.first() {
-                        let _ = upstream_udp.send_to(payload, dest).await;
+                    // Try UDP-over-Proxy first; None means DIRECT
+                    match router
+                        .outbounds()
+                        .exchange_udp(&outbound, &effective_target, payload)
+                        .await
+                    {
+                        Ok(Some(reply_payload)) => {
+                            let fake_from = effective_target
+                                .ip()
+                                .map(|ip| SocketAddr::new(ip, effective_target.port()))
+                                .unwrap_or_else(|| SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), effective_target.port()));
+                            let wrapped = build_socks5_udp_packet(fake_from, &reply_payload);
+                            let _ = client_udp.send_to(&wrapped, src).await;
+                        }
+                        Ok(None) => {
+                            let dest_addrs = match effective_target.ip() {
+                                Some(ip) => vec![SocketAddr::new(ip, effective_target.port())],
+                                None => router
+                                    .outbounds()
+                                    .dns()
+                                    .resolve(&effective_target.dns_name(), effective_target.port())
+                                    .await
+                                    .unwrap_or_default(),
+                            };
+                            if let Some(dest) = dest_addrs.first() {
+                                let _ = upstream_udp.send_to(payload, dest).await;
+                            }
+                        }
+                        Err(_) => {}
                     }
                 }
             }

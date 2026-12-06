@@ -8,6 +8,7 @@ pub mod socks5;
 pub mod tls;
 pub mod trojan;
 pub mod tuic;
+pub mod udp;
 pub mod vless;
 pub mod vmess;
 pub mod wireguard;
@@ -238,6 +239,40 @@ impl OutboundManager {
                 None
             }
         })
+    }
+
+    pub async fn exchange_udp(
+        &self,
+        name: &str,
+        target: &Target,
+        payload: &[u8],
+    ) -> io::Result<Option<Vec<u8>>> {
+        let leaf_name = self.resolve_leaf_name(name);
+        let entry = self.lookup_entry(&leaf_name).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("unknown outbound target `{leaf_name}`"),
+            )
+        })?;
+        match entry {
+            OutboundEntry::Direct => Ok(None), // Caller performs direct UDP relay
+            OutboundEntry::Reject => Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "rejected by routing rules",
+            )),
+            OutboundEntry::Proxy(cfg) => {
+                let reply = udp::exchange_udp_via_proxy(cfg, target, payload, &self.dns).await?;
+                Ok(Some(reply))
+            }
+            OutboundEntry::Unsupported { kind } => Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!("UDP unsupported for `{kind}`"),
+            )),
+            OutboundEntry::Group(_) => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "proxy group cycle",
+            )),
+        }
     }
 
     pub async fn connect(&self, name: &str, target: &Target) -> io::Result<BoxStream> {

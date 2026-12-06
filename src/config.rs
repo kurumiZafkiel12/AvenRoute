@@ -40,6 +40,23 @@ pub struct AuthCredential {
 }
 
 #[allow(dead_code)]
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct TunConfig {
+    #[serde(default)]
+    pub enable: bool,
+    #[serde(default)]
+    pub device: Option<String>,
+    #[serde(default)]
+    pub stack: Option<String>,
+    #[serde(default, rename = "auto-route")]
+    pub auto_route: bool,
+    #[serde(default)]
+    pub mtu: Option<u16>,
+    #[serde(default, rename = "dns-hijack")]
+    pub dns_hijack: Vec<String>,
+}
+
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct AppConfig {
     pub socks5: Option<SocketAddr>,
@@ -54,6 +71,7 @@ pub struct AppConfig {
     pub authentication: Vec<AuthCredential>,
     pub mmdb_path: Option<String>,
     pub dns: DnsConfig,
+    pub tun: TunConfig,
     pub proxies: Vec<ProxyConfig>,
     pub proxy_groups: Vec<ProxyGroupConfig>,
     pub proxy_providers: BTreeMap<String, ProxyProviderConfig>,
@@ -130,7 +148,7 @@ pub struct ProxyConfig {
     pub proxy_type: String,
     #[serde(default)]
     pub server: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_u16_flex")]
     pub port: u16,
     #[serde(default)]
     pub cipher: Option<String>,
@@ -288,15 +306,44 @@ enum LegacyRule {
 
 // --- Mihomo / Clash YAML format ---
 
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    let opt = Option::deserialize(deserializer)?;
+    Ok(opt.unwrap_or_default())
+}
+
+fn deserialize_port_opt<'de, D>(deserializer: D) -> Result<Option<u16>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val: Option<serde_yaml::Value> = Option::deserialize(deserializer)?;
+    match val {
+        None | Some(serde_yaml::Value::Null) => Ok(None),
+        Some(serde_yaml::Value::Number(n)) => Ok(n.as_u64().and_then(|v| u16::try_from(v).ok())),
+        Some(serde_yaml::Value::String(s)) => Ok(s.trim().parse::<u16>().ok()),
+        _ => Ok(None),
+    }
+}
+
+fn deserialize_u16_flex<'de, D>(deserializer: D) -> Result<u16, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(deserialize_port_opt(deserializer)?.unwrap_or(0))
+}
+
 #[derive(Deserialize, Default)]
 struct MihomoYamlConfig {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_port_opt")]
     port: Option<u16>,
-    #[serde(default, rename = "socks-port")]
+    #[serde(default, rename = "socks-port", deserialize_with = "deserialize_port_opt")]
     socks_port: Option<u16>,
-    #[serde(default, rename = "mixed-port")]
+    #[serde(default, rename = "mixed-port", deserialize_with = "deserialize_port_opt")]
     mixed_port: Option<u16>,
-    #[serde(default, rename = "allow-lan")]
+    #[serde(default, rename = "allow-lan", deserialize_with = "deserialize_null_default")]
     allow_lan: bool,
     #[serde(default, rename = "bind-address")]
     bind_address: Option<String>,
@@ -310,27 +357,30 @@ struct MihomoYamlConfig {
     external_controller: Option<String>,
     #[serde(default)]
     secret: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     authentication: Vec<String>,
     #[serde(default, rename = "mmdb-path")]
     mmdb_path: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     dns: DnsConfig,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    tun: TunConfig,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     proxies: Vec<ProxyConfig>,
-    #[serde(default, rename = "proxy-groups")]
+    #[serde(default, rename = "proxy-groups", deserialize_with = "deserialize_null_default")]
     proxy_groups: Vec<ProxyGroupConfig>,
-    #[serde(default, rename = "proxy-providers")]
+    #[serde(default, rename = "proxy-providers", deserialize_with = "deserialize_null_default")]
     proxy_providers: BTreeMap<String, ProxyProviderConfig>,
-    #[serde(default, rename = "rule-providers")]
+    #[serde(default, rename = "rule-providers", deserialize_with = "deserialize_null_default")]
     rule_providers: BTreeMap<String, RuleProviderConfig>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     rules: Vec<String>,
     #[serde(flatten)]
     unknown: BTreeMap<String, serde_yaml::Value>,
 }
 
 pub fn load_config(path: Option<&Path>, content: &str) -> io::Result<AppConfig> {
+    let content = content.strip_prefix('\u{feff}').unwrap_or(content);
     let is_yaml = path
         .and_then(|p| p.extension())
         .and_then(|ext| ext.to_str())
@@ -411,6 +461,7 @@ fn parse_legacy_toml(content: &str) -> io::Result<AppConfig> {
         authentication: Vec::new(),
         mmdb_path: None,
         dns: DnsConfig::default(),
+        tun: TunConfig::default(),
         proxies: Vec::new(),
         proxy_groups: Vec::new(),
         proxy_providers: BTreeMap::new(),
@@ -499,6 +550,7 @@ fn parse_mihomo_yaml(content: &str) -> io::Result<AppConfig> {
         authentication,
         mmdb_path: yaml.mmdb_path,
         dns: yaml.dns,
+        tun: yaml.tun,
         proxies: yaml.proxies,
         proxy_groups: yaml.proxy_groups,
         proxy_providers: yaml.proxy_providers,

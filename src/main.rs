@@ -6,6 +6,7 @@ mod inbound;
 mod outbound;
 mod provider;
 mod route;
+mod tun;
 
 use std::env;
 use std::error::Error;
@@ -192,6 +193,16 @@ async fn main() -> Result<(), Box<dyn Error>> {
             loop {
                 ticker.tick().await;
                 mgr.refresh_auto_groups().await;
+            }
+        });
+    }
+
+    if cfg.tun.enable {
+        let tun_cfg = cfg.tun.clone();
+        let tun_router = Arc::clone(&router);
+        tokio::spawn(async move {
+            if let Err(err) = tun::start_tun(tun_cfg, tun_router).await {
+                eprintln!("[warn] TUN disabled: {err}");
             }
         });
     }

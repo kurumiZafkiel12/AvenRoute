@@ -1,6 +1,6 @@
 [package]
 name = "avenroute"
-version = "0.0.3"
+version = "0.0.4"
 edition = "2024"
 description = "A pure-Rust proxy core with Mihomo YAML import, multi-protocol outbounds, routing, DNS, and Clash API"
 
@@ -38,3 +38,6 @@ toml = "0.9"
 uuid = "1"
 webpki-roots = "0.26"
 x25519-dalek = { version = "2", features = ["static_secrets"] }
+
+[target.'cfg(windows)'.dependencies]
+wintun = "0.5"

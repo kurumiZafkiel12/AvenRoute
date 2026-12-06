@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.0.4
+
+- Add pure-Rust UDP-over-Proxy support for `socks5`, `shadowsocks` (AEAD SIP004), `trojan`, `vless` (including Reality), `hysteria2` (QUIC datagram), and `tuic` v5 (QUIC datagram), wired into SOCKS5 `UDP ASSOCIATE`.
+- Add Windows Wintun TUN mode (`tun:` YAML section, dynamic `wintun.dll` loader with graceful fallback when absent or non-elevated, IPv4 UDP/DNS packet routing).
+- Harden Mihomo YAML parser for real-world airport subscriptions: strip UTF-8 BOM, tolerate `null` collections, and accept both numeric and string ports.
+
 ## 0.0.3
 
 - Add 100% pure-Rust `vmess` AEAD outbound (`auto` / `aes-128-gcm` / `chacha20-poly1305` / `none`, TCP / TLS / WS / gRPC).
