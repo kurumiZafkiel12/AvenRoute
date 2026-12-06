@@ -1,0 +1,12 @@
+[package]
+name = "avenroute"
+version = "0.0.1"
+edition = "2024"
+description = "A Rust-native TCP proxy core with domain and IP routing"
+
+[dependencies]
+httparse = "1"
+ipnet = { version = "2", features = ["serde"] }
+serde = { version = "1", features = ["derive"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+toml = "0.9"

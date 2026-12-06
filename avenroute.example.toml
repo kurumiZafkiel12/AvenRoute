@@ -1,0 +1,13 @@
+socks5 = "127.0.0.1:1080"
+http_connect = "127.0.0.1:8080"
+default_action = "direct"
+
+[[rules]]
+match = "domain_suffix"
+value = "example.invalid"
+action = "reject"
+
+[[rules]]
+match = "ip_cidr"
+value = "192.0.2.0/24"
+action = "reject"
