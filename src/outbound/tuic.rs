@@ -82,6 +82,7 @@ pub async fn connect_tuic(
         _ctrl_send: None,
         _conn: conn,
         _endpoint: endpoint,
+        _pooled: None,
     }))
 }
 

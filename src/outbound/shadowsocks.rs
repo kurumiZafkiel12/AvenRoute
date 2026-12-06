@@ -735,6 +735,7 @@ impl AsyncWrite for Ss2022Stream {
     }
 }
 
+#[allow(dead_code)]
 pub async fn connect_shadowsocks(
     server: &str,
     port: u16,

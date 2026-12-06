@@ -79,6 +79,12 @@ impl ConnectionTracker {
         }
     }
 
+    pub fn clear_active(&self) {
+        if let Ok(mut map) = self.active.write() {
+            map.clear();
+        }
+    }
+
     pub fn snapshot(&self) -> Value {
         let conns: Vec<Value> = self
             .active
@@ -191,6 +197,7 @@ async fn handle_socks5(
                 match connection.unwrap_or_else(|elapsed| Err(elapsed.into())) {
                     Ok(res) => res,
                     Err(error) => {
+                        eprintln!("[route] SOCKS5 {} failed: {error}", target.authority());
                         let code = match error.kind() {
                             io::ErrorKind::PermissionDenied => 2,
                             io::ErrorKind::NetworkUnreachable => 3,
@@ -521,6 +528,7 @@ async fn handle_http(
                             _ => 502,
                         };
                         let _ = reply_http(client, code).await;
+                        eprintln!("[route] HTTP {} failed: {error}", target.authority());
                         return Err(error);
                     }
                 };
@@ -547,6 +555,7 @@ async fn handle_http(
                             _ => 502,
                         };
                         let _ = reply_http(client, code).await;
+                        eprintln!("[route] HTTP {} failed: {error}", target.authority());
                         return Err(error);
                     }
                 };

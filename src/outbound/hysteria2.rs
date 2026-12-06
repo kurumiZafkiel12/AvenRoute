@@ -1,8 +1,11 @@
+use std::collections::HashMap;
 use std::io;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll};
 
+use blake2::digest::consts::U32;
+use blake2::{Blake2b, Digest};
 use quinn::crypto::rustls::QuicClientConfig;
 use quinn::{ClientConfig, Endpoint, RecvStream, SendStream};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
@@ -10,6 +13,54 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 use crate::dns::DnsResolver;
 use crate::outbound::tls::{BoxStream, build_rustls_client_config};
 use crate::route::Target;
+
+#[allow(dead_code)]
+type Blake2b256 = Blake2b<U32>;
+
+pub struct PooledHy2 {
+    conn: quinn::Connection,
+    _ctrl_send: SendStream,
+    _endpoint: Endpoint,
+}
+
+fn hy2_pool() -> &'static Mutex<HashMap<String, Arc<PooledHy2>>> {
+    static POOL: OnceLock<Mutex<HashMap<String, Arc<PooledHy2>>>> = OnceLock::new();
+    POOL.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Pure-Rust Hysteria2 Salamander obfuscation (8-byte salt + BLAKE2b-256 keystream XOR).
+#[allow(dead_code)]
+pub fn salamander_obfuscate(password: &[u8], salt: &[u8; 8], payload: &[u8]) -> Vec<u8> {
+    let mut hasher = Blake2b256::new();
+    hasher.update(password);
+    hasher.update(salt);
+    let key: [u8; 32] = hasher.finalize().into();
+
+    let mut out = Vec::with_capacity(8 + payload.len());
+    out.extend_from_slice(salt);
+    for (i, &b) in payload.iter().enumerate() {
+        out.push(b ^ key[i % 32]);
+    }
+    out
+}
+
+#[allow(dead_code)]
+pub fn salamander_deobfuscate(password: &[u8], packet: &[u8]) -> Option<Vec<u8>> {
+    if packet.len() < 8 {
+        return None;
+    }
+    let salt = &packet[..8];
+    let mut hasher = Blake2b256::new();
+    hasher.update(password);
+    hasher.update(salt);
+    let key: [u8; 32] = hasher.finalize().into();
+
+    let mut out = Vec::with_capacity(packet.len() - 8);
+    for (i, &b) in packet[8..].iter().enumerate() {
+        out.push(b ^ key[i % 32]);
+    }
+    Some(out)
+}
 
 pub struct QuicBiStream {
     pub send: SendStream,
@@ -19,6 +70,7 @@ pub struct QuicBiStream {
     // Keep endpoint & connection alive for the lifetime of the stream
     pub _conn: quinn::Connection,
     pub _endpoint: Endpoint,
+    pub _pooled: Option<Arc<PooledHy2>>,
 }
 
 impl AsyncRead for QuicBiStream {
@@ -132,58 +184,88 @@ pub async fn connect_hysteria2(
     dns: &DnsResolver,
 ) -> io::Result<BoxStream> {
     let actual_port = pick_hy2_port(port, ports);
-    let effective_alpn = if alpn.is_empty() {
-        vec!["h3".to_owned()]
+    let pool_key = format!("{server}:{actual_port}:{}", sni.unwrap_or(server));
+
+    // Try reusing an existing authenticated QUIC connection from the pool
+    let cached = hy2_pool()
+        .lock()
+        .ok()
+        .and_then(|map| map.get(&pool_key).cloned())
+        .filter(|entry| entry.conn.close_reason().is_none());
+
+    let pooled = if let Some(entry) = cached {
+        entry
     } else {
-        alpn.to_vec()
+        let effective_alpn = if alpn.is_empty() {
+            vec!["h3".to_owned()]
+        } else {
+            alpn.to_vec()
+        };
+        let (endpoint, conn) = dial_quic(
+            server,
+            actual_port,
+            sni,
+            skip_cert_verify,
+            &effective_alpn,
+            dns,
+        )
+        .await?;
+
+        // 1. Open HTTP/3 control stream (type 0x00) + empty SETTINGS frame (0x04, 0x00)
+        // MUST stay open for the entire connection lifetime (RFC 9114 Section 6.2.1)
+        let mut ctrl_send = conn
+            .open_uni()
+            .await
+            .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("Hysteria2 ctrl stream: {e}")))?;
+        ctrl_send.write_all(&[0x00, 0x04, 0x00]).await?;
+
+        // 2. Send Hysteria2 HTTP/3 POST /auth request with QPACK literal headers
+        let (mut auth_send, mut auth_recv) = conn
+            .open_bi()
+            .await
+            .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("Hysteria2 auth stream: {e}")))?;
+
+        let headers_frame = build_h3_auth_frame(password);
+        auth_send.write_all(&headers_frame).await?;
+        auth_send
+            .finish()
+            .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("Hysteria2 auth finish: {e}")))?;
+
+        let resp_bytes = auth_recv
+            .read_to_end(4096)
+            .await
+            .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("Hysteria2 auth read: {e}")))?;
+        if !is_hysteria2_auth_ok(&resp_bytes) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Hysteria2 authentication rejected (expected HTTP/3 status 233)",
+            ));
+        }
+
+        let entry = Arc::new(PooledHy2 {
+            conn,
+            _ctrl_send: ctrl_send,
+            _endpoint: endpoint,
+        });
+        if let Ok(mut map) = hy2_pool().lock() {
+            map.insert(pool_key.clone(), Arc::clone(&entry));
+        }
+        entry
     };
-    let (endpoint, conn) = dial_quic(
-        server,
-        actual_port,
-        sni,
-        skip_cert_verify,
-        &effective_alpn,
-        dns,
-    )
-    .await?;
 
-    // 1. Open HTTP/3 control stream (type 0x00) + empty SETTINGS frame (0x04, 0x00)
-    // MUST stay open for the entire connection lifetime (RFC 9114 Section 6.2.1)
-    let mut ctrl_send = conn
-        .open_uni()
-        .await
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("Hysteria2 ctrl stream: {e}")))?;
-    ctrl_send.write_all(&[0x00, 0x04, 0x00]).await?;
-
-    // 2. Send Hysteria2 HTTP/3 POST /auth request with QPACK literal headers
-    let (mut auth_send, mut auth_recv) = conn
-        .open_bi()
-        .await
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("Hysteria2 auth stream: {e}")))?;
-
-    let headers_frame = build_h3_auth_frame(password);
-    auth_send.write_all(&headers_frame).await?;
-    auth_send
-        .finish()
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("Hysteria2 auth finish: {e}")))?;
-
-    // Read HTTP/3 auth response (expect H3 HEADERS frame with status 233, plain or Huffman-encoded)
-    let resp_bytes = auth_recv
-        .read_to_end(4096)
-        .await
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("Hysteria2 auth read: {e}")))?;
-    if !is_hysteria2_auth_ok(&resp_bytes) {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "Hysteria2 authentication rejected (expected HTTP/3 status 233)",
-        ));
-    }
-
-    // 3. Open TCP request bidirectional stream: varint(0x401) + addr + padding
-    let (mut send, mut recv) = conn
-        .open_bi()
-        .await
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("Hysteria2 TCP stream: {e}")))?;
+    // 3. Open TCP request bidirectional stream on pooled QUIC connection
+    let (mut send, mut recv) = match pooled.conn.open_bi().await {
+        Ok(pair) => pair,
+        Err(e) => {
+            if let Ok(mut map) = hy2_pool().lock() {
+                map.remove(&pool_key);
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::Other,
+                format!("Hysteria2 TCP stream: {e}"),
+            ));
+        }
+    };
 
     let authority = target.authority();
     let mut req = Vec::with_capacity(32 + authority.len());
@@ -220,9 +302,10 @@ pub async fn connect_hysteria2(
     Ok(Box::new(QuicBiStream {
         send,
         recv,
-        _ctrl_send: Some(ctrl_send),
-        _conn: conn,
-        _endpoint: endpoint,
+        _ctrl_send: None,
+        _conn: pooled.conn.clone(),
+        _endpoint: pooled._endpoint.clone(),
+        _pooled: Some(pooled),
     }))
 }
 
@@ -341,5 +424,9 @@ mod tests {
         let frame = build_h3_auth_frame("my-hy2-pass");
         assert_eq!(frame[0], 0x01); // H3 HEADERS frame type
         assert!(frame.windows(11).any(|w| w == b"my-hy2-pass"));
+
+        let obfs = salamander_obfuscate(b"salamander-key", &[1, 2, 3, 4, 5, 6, 7, 8], b"quic-pkt");
+        let plain = salamander_deobfuscate(b"salamander-key", &obfs).unwrap();
+        assert_eq!(plain, b"quic-pkt");
     }
 }

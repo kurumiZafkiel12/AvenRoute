@@ -302,7 +302,7 @@ rules:
         )
         stack.callback(lambda: (proc.terminate(), proc.wait(timeout=5), proc.stdout.close()))
 
-        assert proc.stdout.readline().startswith("AvenRoute 0.0.6")
+        assert proc.stdout.readline().startswith("AvenRoute 0.1.0")
         mixed_line = proc.stdout.readline().strip()
         api_line = proc.stdout.readline().strip()
         assert mixed_line.startswith("MIXED "), mixed_line
@@ -339,7 +339,7 @@ rules:
 
         # Clash API /version, /configs, /proxies, /rules, /connections
         st, ver = api_call(api_url, "/version", token="top-secret-token")
-        assert st == 200 and ver["version"] == "0.0.6" and ver["meta"] is True
+        assert st == 200 and ver["version"] == "0.1.0" and ver["meta"] is True
 
         st, proxies = api_call(api_url, "/proxies", token="top-secret-token")
         assert st == 200 and proxies["proxies"]["Proxy"]["now"] == "UpstreamSocks"

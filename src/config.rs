@@ -59,6 +59,7 @@ pub struct TunConfig {
 #[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct AppConfig {
+    pub source_format: String,
     pub socks5: Option<SocketAddr>,
     pub http_connect: Option<SocketAddr>,
     pub mixed: Option<SocketAddr>,
@@ -459,10 +460,18 @@ struct MihomoYamlConfig {
 
 pub fn load_config(path: Option<&Path>, content: &str) -> io::Result<AppConfig> {
     let content = content.strip_prefix('\u{feff}').unwrap_or(content);
-    let is_yaml = path
+    let ext = path
         .and_then(|p| p.extension())
         .and_then(|ext| ext.to_str())
-        .map(|ext| matches!(ext.to_ascii_lowercase().as_str(), "yaml" | "yml"))
+        .map(|s| s.to_ascii_lowercase());
+
+    if ext.as_deref() == Some("json") || content.trim_start().starts_with('{') {
+        return parse_singbox_json(content);
+    }
+
+    let is_yaml = ext
+        .as_deref()
+        .map(|e| matches!(e, "yaml" | "yml"))
         .unwrap_or_else(|| looks_like_yaml(content));
 
     if is_yaml {
@@ -527,6 +536,7 @@ fn parse_legacy_toml(content: &str) -> io::Result<AppConfig> {
         .collect();
 
     Ok(AppConfig {
+        source_format: "legacy-toml".to_owned(),
         socks5: Some(legacy.socks5),
         http_connect: Some(legacy.http_connect),
         mixed: None,
@@ -649,6 +659,7 @@ fn parse_mihomo_yaml(content: &str) -> io::Result<AppConfig> {
     let rules = yaml.rules.into_iter().map(RawRule::Mihomo).collect();
 
     Ok(AppConfig {
+        source_format: "mihomo-yaml".to_owned(),
         socks5,
         http_connect,
         mixed,
@@ -694,6 +705,262 @@ fn resolve_bind_ip(allow_lan: bool, bind_address: Option<&str>) -> io::Result<Ip
     } else {
         Ok(IpAddr::V4(Ipv4Addr::LOCALHOST))
     }
+}
+
+/// Compile a sing-box JSON configuration into AvenRoute's unified internal IR (`AppConfig`).
+fn parse_singbox_json(content: &str) -> io::Result<AppConfig> {
+    let root: serde_json::Value = serde_json::from_str(content)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("sing-box JSON parse error: {e}")))?;
+    let mut warnings = Vec::new();
+    let mut mixed = None;
+    let mut socks5 = None;
+    let mut http_connect = None;
+    let mut allow_lan = false;
+    let mut tun = TunConfig::default();
+
+    if let Some(inbounds) = root.get("inbounds").and_then(|v| v.as_array()) {
+        for inb in inbounds {
+            let kind = inb.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            let listen = inb.get("listen").and_then(|v| v.as_str()).unwrap_or("127.0.0.1");
+            let port = inb.get("listen_port").and_then(|v| v.as_u64()).unwrap_or(0) as u16;
+            let ip: IpAddr = listen.parse().unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
+            if !ip.is_loopback() {
+                allow_lan = true;
+            }
+            match kind {
+                "mixed" => mixed = Some(SocketAddr::new(ip, port)),
+                "socks" => socks5 = Some(SocketAddr::new(ip, port)),
+                "http" => http_connect = Some(SocketAddr::new(ip, port)),
+                "tun" => {
+                    tun.enable = true;
+                    tun.device = inb.get("interface_name").and_then(|v| v.as_str()).map(str::to_owned);
+                    tun.auto_route = inb.get("auto_route").and_then(|v| v.as_bool()).unwrap_or(true);
+                }
+                other => warnings.push(format!("sing-box: ignored unsupported inbound `{other}`")),
+            }
+        }
+    }
+    if mixed.is_none() && socks5.is_none() && http_connect.is_none() {
+        mixed = Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 7890));
+    }
+
+    let mut proxies = Vec::new();
+    let mut proxy_groups = Vec::new();
+    if let Some(outbounds) = root.get("outbounds").and_then(|v| v.as_array()) {
+        for ob in outbounds {
+            let tag = ob.get("tag").and_then(|v| v.as_str()).unwrap_or("").to_owned();
+            let kind = ob.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            if tag.is_empty() {
+                continue;
+            }
+            match kind {
+                "direct" | "block" | "dns" => {}
+                "selector" | "urltest" => {
+                    let members = ob
+                        .get("outbounds")
+                        .and_then(|v| v.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|x| x.as_str().map(str::to_owned))
+                                .collect::<Vec<_>>()
+                        })
+                        .unwrap_or_default();
+                    proxy_groups.push(ProxyGroupConfig {
+                        name: tag,
+                        group_type: if kind == "urltest" { "url-test" } else { "select" }.to_owned(),
+                        proxies: members,
+                        use_providers: Vec::new(),
+                        url: ob.get("url").and_then(|v| v.as_str()).map(str::to_owned),
+                        interval: Some(300),
+                        tolerance: None,
+                        extra: HashMap::new(),
+                    });
+                }
+                "shadowsocks" | "vmess" | "trojan" | "vless" | "hysteria2" | "tuic" | "wireguard"
+                | "socks" | "http" => {
+                    let tls_obj = ob.get("tls");
+                    let tls_enabled = tls_obj.and_then(|t| t.get("enabled")).and_then(|v| v.as_bool());
+                    let sni = tls_obj
+                        .and_then(|t| t.get("server_name"))
+                        .and_then(|v| v.as_str())
+                        .map(str::to_owned);
+                    let skip_cert = tls_obj
+                        .and_then(|t| t.get("insecure"))
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let reality_opts = tls_obj.and_then(|t| t.get("reality")).and_then(|r| {
+                        if r.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false) {
+                            Some(RealityOpts {
+                                public_key: r.get("public_key").and_then(|v| v.as_str()).map(str::to_owned),
+                                short_id: r.get("short_id").and_then(|v| v.as_str()).map(str::to_owned),
+                            })
+                        } else {
+                            None
+                        }
+                    });
+                    let transport = ob.get("transport");
+                    let net_type = transport.and_then(|t| t.get("type")).and_then(|v| v.as_str()).map(str::to_owned);
+                    let ws_opts = if net_type.as_deref() == Some("ws") {
+                        Some(WsOpts {
+                            path: transport.and_then(|t| t.get("path")).and_then(|v| v.as_str()).map(str::to_owned),
+                            headers: HashMap::new(),
+                        })
+                    } else {
+                        None
+                    };
+                    let grpc_opts = if net_type.as_deref() == Some("grpc") {
+                        Some(GrpcOpts {
+                            grpc_service_name: transport
+                                .and_then(|t| t.get("service_name"))
+                                .and_then(|v| v.as_str())
+                                .map(str::to_owned),
+                        })
+                    } else {
+                        None
+                    };
+                    proxies.push(ProxyConfig {
+                        name: tag,
+                        proxy_type: if kind == "shadowsocks" { "ss" } else { kind }.to_owned(),
+                        server: ob.get("server").and_then(|v| v.as_str()).unwrap_or("").to_owned(),
+                        port: ob.get("server_port").and_then(|v| v.as_u64()).unwrap_or(0) as u16,
+                        cipher: ob
+                            .get("method")
+                            .or_else(|| ob.get("security"))
+                            .and_then(|v| v.as_str())
+                            .map(str::to_owned),
+                        password: ob.get("password").and_then(|v| v.as_str()).map(str::to_owned),
+                        uuid: ob.get("uuid").and_then(|v| v.as_str()).map(str::to_owned),
+                        username: ob.get("username").and_then(|v| v.as_str()).map(str::to_owned),
+                        tls: tls_enabled,
+                        sni,
+                        skip_cert_verify: skip_cert,
+                        alpn: Vec::new(),
+                        network: net_type,
+                        ws_opts,
+                        grpc_opts,
+                        reality_opts,
+                        udp: Some(true),
+                        flow: ob.get("flow").and_then(|v| v.as_str()).map(str::to_owned),
+                        client_fingerprint: None,
+                        alter_id: Some(0),
+                        up: None,
+                        down: None,
+                        obfs: ob
+                            .get("obfs")
+                            .and_then(|o| o.get("type"))
+                            .and_then(|v| v.as_str())
+                            .map(str::to_owned),
+                        obfs_password: ob
+                            .get("obfs")
+                            .and_then(|o| o.get("password"))
+                            .and_then(|v| v.as_str())
+                            .map(str::to_owned),
+                        congestion_controller: None,
+                        ip: ob
+                            .get("local_address")
+                            .and_then(|v| v.as_array())
+                            .and_then(|a| a.first())
+                            .and_then(|v| v.as_str())
+                            .map(str::to_owned),
+                        ipv6: None,
+                        private_key: ob.get("private_key").and_then(|v| v.as_str()).map(str::to_owned),
+                        public_key: ob.get("peer_public_key").and_then(|v| v.as_str()).map(str::to_owned),
+                        pre_shared_key: ob.get("pre_shared_key").and_then(|v| v.as_str()).map(str::to_owned),
+                        mtu: ob.get("mtu").and_then(|v| v.as_u64()).map(|v| v as u16),
+                        reserved: None,
+                        dialer_proxy: ob.get("detour").and_then(|v| v.as_str()).map(str::to_owned),
+                        ports: None,
+                        extra: HashMap::new(),
+                    });
+                }
+                other => warnings.push(format!("sing-box: ignored unsupported outbound `{tag}` ({other})")),
+            }
+        }
+    }
+
+    let mut rules = Vec::new();
+    let default_target = root
+        .get("route")
+        .and_then(|r| r.get("final"))
+        .and_then(|v| v.as_str())
+        .map(|t| if t.eq_ignore_ascii_case("direct") { "DIRECT".to_owned() } else { t.to_owned() })
+        .unwrap_or_else(|| "DIRECT".to_owned());
+
+    if let Some(route_rules) = root
+        .get("route")
+        .and_then(|r| r.get("rules"))
+        .and_then(|v| v.as_array())
+    {
+        for r in route_rules {
+            let outbound = r
+                .get("outbound")
+                .and_then(|v| v.as_str())
+                .map(|t| match t.to_ascii_lowercase().as_str() {
+                    "direct" => "DIRECT".to_owned(),
+                    "block" => "REJECT".to_owned(),
+                    _ => t.to_owned(),
+                })
+                .unwrap_or_else(|| default_target.clone());
+            for (json_key, rule_kind) in [
+                ("domain", "DOMAIN"),
+                ("domain_suffix", "DOMAIN-SUFFIX"),
+                ("domain_keyword", "DOMAIN-KEYWORD"),
+                ("ip_cidr", "IP-CIDR"),
+                ("geoip", "GEOIP"),
+            ] {
+                if let Some(items) = r.get(json_key).and_then(|v| v.as_array()) {
+                    for item in items {
+                        if let Some(val) = item.as_str() {
+                            rules.push(RawRule::Structured {
+                                kind: rule_kind.to_owned(),
+                                value: val.to_owned(),
+                                target: outbound.clone(),
+                                no_resolve: true,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let external_controller = root
+        .get("experimental")
+        .and_then(|e| e.get("clash_api"))
+        .and_then(|c| c.get("external_controller"))
+        .and_then(|v| v.as_str())
+        .and_then(|s| s.parse::<SocketAddr>().ok());
+    let secret = root
+        .get("experimental")
+        .and_then(|e| e.get("clash_api"))
+        .and_then(|c| c.get("secret"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    Ok(AppConfig {
+        source_format: "sing-box-json".to_owned(),
+        socks5,
+        http_connect,
+        mixed,
+        allow_lan,
+        mode: RouteMode::Rule,
+        log_level: "info".to_owned(),
+        max_connections: 1024,
+        external_controller,
+        secret,
+        authentication: Vec::new(),
+        mmdb_path: None,
+        dns: DnsConfig::default(),
+        tun,
+        proxies,
+        proxy_groups,
+        proxy_providers: BTreeMap::new(),
+        rule_providers: BTreeMap::new(),
+        rules,
+        default_target,
+        warnings,
+    })
 }
 
 #[cfg(test)]

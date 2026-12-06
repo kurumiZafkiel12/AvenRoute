@@ -1,25 +1,38 @@
 use std::io;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::path::PathBuf;
+use std::sync::{Arc, RwLock};
 
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
 use crate::config::RouteMode;
+use crate::dns::DnsResolver;
+use crate::geoip::GeoIpDb;
 use crate::inbound::ConnectionTracker;
+use crate::outbound::OutboundManager;
 use crate::route::Router;
 
 const MAX_API_REQ: usize = 65536;
 
 pub struct ApiState {
-    pub router: Arc<Router>,
+    pub router: Arc<RwLock<Arc<Router>>>,
     pub tracker: Arc<ConnectionTracker>,
     pub secret: Option<String>,
     pub allow_lan: bool,
     pub mixed_port: u16,
     pub socks_port: u16,
     pub http_port: u16,
+    pub source_format: RwLock<String>,
+    pub warnings: RwLock<Vec<String>>,
+    pub blocked_local_ports: Vec<u16>,
+}
+
+impl ApiState {
+    pub fn current_router(&self) -> Arc<Router> {
+        self.router.read().unwrap().clone()
+    }
 }
 
 pub async fn serve(listener: TcpListener, state: Arc<ApiState>) -> io::Result<()> {
@@ -127,6 +140,9 @@ async fn handle_client(mut stream: TcpStream, state: Arc<ApiState>) -> io::Resul
             .await
         }
         ("GET", "/configs") => {
+            let router = state.current_router();
+            let fmt = state.source_format.read().map(|s| s.clone()).unwrap_or_default();
+            let warns = state.warnings.read().map(|w| w.clone()).unwrap_or_default();
             write_json(
                 &mut stream,
                 200,
@@ -135,34 +151,67 @@ async fn handle_client(mut stream: TcpStream, state: Arc<ApiState>) -> io::Resul
                     "socks-port": state.socks_port,
                     "mixed-port": state.mixed_port,
                     "allow-lan": state.allow_lan,
-                    "mode": state.router.mode().as_str(),
+                    "mode": router.mode().as_str(),
+                    "source-format": fmt,
+                    "warnings": warns,
                 }),
             )
             .await
         }
         ("PATCH", "/configs") => {
+            let router = state.current_router();
             if let Ok(payload) = serde_json::from_slice::<Value>(body)
                 && let Some(mode_str) = payload.get("mode").and_then(Value::as_str)
                 && let Some(mode) = RouteMode::parse(mode_str)
             {
-                state.router.set_mode(mode);
+                router.set_mode(mode);
                 return write_empty(&mut stream, 204).await;
             }
             write_json(&mut stream, 400, &json!({ "message": "invalid config patch" })).await
         }
+        ("PUT", "/configs") => {
+            let path_opt = serde_json::from_slice::<Value>(body)
+                .ok()
+                .and_then(|v| v.get("path").and_then(Value::as_str).map(PathBuf::from));
+            let Some(cfg_path) = path_opt else {
+                return write_json(&mut stream, 400, &json!({ "message": "missing config `path`" })).await;
+            };
+            match reload_router_from_path(&cfg_path, &state.blocked_local_ports).await {
+                Ok((new_router, fmt, warns)) => {
+                    if let Ok(mut guard) = state.router.write() {
+                        *guard = new_router;
+                    }
+                    if let Ok(mut f) = state.source_format.write() {
+                        *f = fmt;
+                    }
+                    if let Ok(mut w) = state.warnings.write() {
+                        *w = warns;
+                    }
+                    write_empty(&mut stream, 204).await
+                }
+                Err(err) => {
+                    write_json(&mut stream, 400, &json!({ "message": format!("reload failed: {err}") })).await
+                }
+            }
+        }
         ("GET", "/proxies") => {
-            let snap = state.router.outbounds().snapshot_proxies();
+            let snap = state.current_router().outbounds().snapshot_proxies();
             write_json(&mut stream, 200, &snap).await
         }
         ("GET", "/rules") => {
-            let snap = state.router.snapshot_rules();
+            let snap = state.current_router().snapshot_rules();
             write_json(&mut stream, 200, &snap).await
         }
         ("GET", "/connections") => {
             let snap = state.tracker.snapshot();
             write_json(&mut stream, 200, &snap).await
         }
+        ("DELETE", "/connections") => {
+            state.tracker.clear_active();
+            write_empty(&mut stream, 204).await
+        }
         _ if path.starts_with("/proxies/") => {
+            let router = state.current_router();
             let rest = &path["/proxies/".len()..];
             if let Some(raw_name) = rest.strip_suffix("/delay") {
                 let name = url_decode(raw_name);
@@ -171,8 +220,7 @@ async fn handle_client(mut stream: TcpStream, state: Arc<ApiState>) -> io::Resul
                 let timeout_ms = extract_query_param(query, "timeout")
                     .and_then(|t| t.parse::<u64>().ok())
                     .unwrap_or(5000);
-                match state
-                    .router
+                match router
                     .outbounds()
                     .test_delay(&name, &url, timeout_ms)
                     .await
@@ -186,7 +234,7 @@ async fn handle_client(mut stream: TcpStream, state: Arc<ApiState>) -> io::Resul
             } else {
                 let name = url_decode(rest);
                 match method.as_str() {
-                    "GET" => match state.router.outbounds().snapshot_proxy(&name) {
+                    "GET" => match router.outbounds().snapshot_proxy(&name) {
                         Some(v) => write_json(&mut stream, 200, &v).await,
                         None => {
                             write_json(&mut stream, 404, &json!({ "message": "proxy not found" }))
@@ -199,7 +247,7 @@ async fn handle_client(mut stream: TcpStream, state: Arc<ApiState>) -> io::Resul
                             .and_then(|v| v.get("name").and_then(Value::as_str).map(str::to_owned));
                         match selected {
                             Some(target) => {
-                                match state.router.outbounds().select_proxy(&name, &target) {
+                                match router.outbounds().select_proxy(&name, &target) {
                                     Ok(()) => write_empty(&mut stream, 204).await,
                                     Err(err) => {
                                         write_json(
@@ -227,6 +275,55 @@ async fn handle_client(mut stream: TcpStream, state: Arc<ApiState>) -> io::Resul
         }
         _ => write_json(&mut stream, 404, &json!({ "message": "not found" })).await,
     }
+}
+
+async fn reload_router_from_path(
+    path: &PathBuf,
+    blocked_local_ports: &[u16],
+) -> io::Result<(Arc<Router>, String, Vec<String>)> {
+    let source = std::fs::read_to_string(path)?;
+    let cfg = crate::config::load_config(Some(path.as_path()), &source)?;
+    let base_dir = path.parent();
+    let providers = crate::provider::load_all_providers(
+        &cfg.proxy_providers,
+        &cfg.rule_providers,
+        base_dir,
+    )
+    .await;
+    let dns = Arc::new(DnsResolver::new(&cfg.dns));
+    let geoip = Arc::new(GeoIpDb::load(cfg.mmdb_path.as_deref(), base_dir));
+    let global_target = if cfg
+        .proxy_groups
+        .iter()
+        .any(|g| g.name.eq_ignore_ascii_case("GLOBAL"))
+    {
+        "GLOBAL".to_owned()
+    } else if let Some(first) = cfg.proxy_groups.first() {
+        first.name.clone()
+    } else {
+        cfg.default_target.clone()
+    };
+    let outbounds = Arc::new(OutboundManager::new(
+        cfg.proxies,
+        &providers.proxy_sets,
+        cfg.proxy_groups,
+        Arc::clone(&dns),
+        blocked_local_ports.to_vec(),
+    ));
+    let router = Arc::new(Router::new(
+        cfg.rules,
+        &providers.rule_sets,
+        cfg.default_target,
+        global_target,
+        cfg.mode,
+        Arc::clone(&outbounds),
+        geoip,
+    ));
+    let mut warnings = cfg.warnings;
+    warnings.extend(providers.warnings);
+    warnings.extend(outbounds.warnings.clone());
+    warnings.extend(router.warnings.clone());
+    Ok((router, cfg.source_format, warnings))
 }
 
 fn find_header_end(buf: &[u8]) -> Option<usize> {

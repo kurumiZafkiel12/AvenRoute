@@ -12,7 +12,7 @@ use std::env;
 use std::error::Error;
 use std::io;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
@@ -148,7 +148,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         &providers.proxy_sets,
         cfg.proxy_groups,
         Arc::clone(&dns),
-        blocked_local_ports,
+        blocked_local_ports.clone(),
     ));
     for warning in &outbounds.warnings {
         eprintln!("[warn] {warning}");
@@ -167,6 +167,12 @@ async fn main() -> Result<(), Box<dyn Error>> {
         eprintln!("[warn] {warning}");
     }
 
+    let mut all_warnings = cfg.warnings;
+    all_warnings.extend(providers.warnings);
+    all_warnings.extend(outbounds.warnings.clone());
+    all_warnings.extend(router.warnings.clone());
+
+    let shared_router = Arc::new(RwLock::new(Arc::clone(&router)));
     let tracker = Arc::new(ConnectionTracker::new());
     let auth: Arc<[AuthCredential]> = cfg.authentication.into();
     let slots = Arc::new(Semaphore::new(cfg.max_connections));
@@ -209,21 +215,21 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
     let mut servers = JoinSet::new();
     if let Some(l) = socks_listener {
-        let r = Arc::clone(&router);
+        let r = Arc::clone(&shared_router);
         let s = Arc::clone(&slots);
         let a = Arc::clone(&auth);
         let t = Arc::clone(&tracker);
         servers.spawn(async move { serve_inbound(l, Inbound::Socks5, r, s, a, t).await });
     }
     if let Some(l) = http_listener {
-        let r = Arc::clone(&router);
+        let r = Arc::clone(&shared_router);
         let s = Arc::clone(&slots);
         let a = Arc::clone(&auth);
         let t = Arc::clone(&tracker);
         servers.spawn(async move { serve_inbound(l, Inbound::Http, r, s, a, t).await });
     }
     if let Some(l) = mixed_listener {
-        let r = Arc::clone(&router);
+        let r = Arc::clone(&shared_router);
         let s = Arc::clone(&slots);
         let a = Arc::clone(&auth);
         let t = Arc::clone(&tracker);
@@ -231,13 +237,16 @@ async fn main() -> Result<(), Box<dyn Error>> {
     }
     if let Some(l) = api_listener {
         let state = Arc::new(ApiState {
-            router: Arc::clone(&router),
+            router: Arc::clone(&shared_router),
             tracker: Arc::clone(&tracker),
             secret: cfg.secret,
             allow_lan: cfg.allow_lan,
             mixed_port,
             socks_port,
             http_port,
+            source_format: RwLock::new(cfg.source_format),
+            warnings: RwLock::new(all_warnings),
+            blocked_local_ports,
         });
         servers.spawn(async move { api::serve(l, state).await });
     }
@@ -259,7 +268,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
 async fn serve_inbound(
     listener: TcpListener,
     inbound: Inbound,
-    router: Arc<Router>,
+    shared_router: Arc<RwLock<Arc<Router>>>,
     slots: Arc<Semaphore>,
     auth: Arc<[AuthCredential]>,
     tracker: Arc<ConnectionTracker>,
@@ -270,7 +279,7 @@ async fn serve_inbound(
             eprintln!("[warn] max_connections limit reached; dropping incoming connection");
             continue;
         };
-        let router = Arc::clone(&router);
+        let router = shared_router.read().unwrap().clone();
         let auth = Arc::clone(&auth);
         let tracker = Arc::clone(&tracker);
         tokio::spawn(async move {
