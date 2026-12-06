@@ -7,10 +7,9 @@ use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use uuid::Uuid;
 
 use crate::config::{GrpcOpts, RealityOpts, WsOpts};
-use crate::dns::DnsResolver;
 use crate::outbound::grpc::wrap_grpc;
 use crate::outbound::reality::connect_reality;
-use crate::outbound::tls::{BoxStream, connect_tcp, wrap_tls, wrap_ws};
+use crate::outbound::tls::{BoxStream, wrap_tls, wrap_ws};
 use crate::route::Target;
 
 enum VlessReadState {
@@ -123,9 +122,9 @@ impl AsyncWrite for VlessStream {
     }
 }
 
-pub async fn connect_vless(
+pub async fn connect_vless_over(
+    mut stream: BoxStream,
     server: &str,
-    port: u16,
     uuid_str: &str,
     use_tls: bool,
     sni: Option<&str>,
@@ -136,13 +135,9 @@ pub async fn connect_vless(
     grpc_opts: Option<&GrpcOpts>,
     reality_opts: Option<&RealityOpts>,
     target: &Target,
-    dns: &DnsResolver,
 ) -> io::Result<BoxStream> {
     let uuid = Uuid::parse_str(uuid_str.trim())
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("invalid VLESS UUID: {e}")))?;
-
-    let tcp = connect_tcp(server, port, dns).await?;
-    let mut stream: BoxStream = Box::new(tcp);
 
     let server_name = sni.unwrap_or(server);
     let is_grpc = network.is_some_and(|n| n.eq_ignore_ascii_case("grpc"));

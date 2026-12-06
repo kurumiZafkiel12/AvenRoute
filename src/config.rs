@@ -208,6 +208,10 @@ pub struct ProxyConfig {
     pub mtu: Option<u16>,
     #[serde(default)]
     pub reserved: Option<Vec<u8>>,
+    #[serde(default, rename = "dialer-proxy")]
+    pub dialer_proxy: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_opt_string_flex")]
+    pub ports: Option<String>,
     #[serde(flatten)]
     pub extra: HashMap<String, serde_yaml::Value>,
 }

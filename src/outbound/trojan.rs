@@ -4,15 +4,14 @@ use sha2::{Digest, Sha224};
 use tokio::io::AsyncWriteExt;
 
 use crate::config::{GrpcOpts, WsOpts};
-use crate::dns::DnsResolver;
 use crate::outbound::grpc::wrap_grpc;
 use crate::outbound::socks5::encode_socks_addr;
-use crate::outbound::tls::{BoxStream, connect_tcp, wrap_tls, wrap_ws};
+use crate::outbound::tls::{BoxStream, wrap_tls, wrap_ws};
 use crate::route::Target;
 
-pub async fn connect_trojan(
+pub async fn connect_trojan_over(
+    base: BoxStream,
     server: &str,
-    port: u16,
     password: &str,
     sni: Option<&str>,
     skip_cert_verify: bool,
@@ -21,9 +20,7 @@ pub async fn connect_trojan(
     ws_opts: Option<&WsOpts>,
     grpc_opts: Option<&GrpcOpts>,
     target: &Target,
-    dns: &DnsResolver,
 ) -> io::Result<BoxStream> {
-    let tcp = connect_tcp(server, port, dns).await?;
     let server_name = sni.unwrap_or(server);
     let is_grpc = network.is_some_and(|n| n.eq_ignore_ascii_case("grpc"));
     let effective_alpn: Vec<String> = if alpn.is_empty() && is_grpc {
@@ -31,8 +28,7 @@ pub async fn connect_trojan(
     } else {
         alpn.to_vec()
     };
-    let mut stream: BoxStream =
-        wrap_tls(Box::new(tcp), server_name, skip_cert_verify, &effective_alpn).await?;
+    let mut stream: BoxStream = wrap_tls(base, server_name, skip_cert_verify, &effective_alpn).await?;
 
     if network.is_some_and(|n| n.eq_ignore_ascii_case("ws")) {
         let path = ws_opts

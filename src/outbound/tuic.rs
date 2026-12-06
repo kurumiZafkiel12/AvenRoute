@@ -79,6 +79,7 @@ pub async fn connect_tuic(
     Ok(Box::new(QuicBiStream {
         send,
         recv,
+        _ctrl_send: None,
         _conn: conn,
         _endpoint: endpoint,
     }))

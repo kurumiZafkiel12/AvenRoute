@@ -1,6 +1,6 @@
 [package]
 name = "avenroute"
-version = "0.0.5"
+version = "0.0.6"
 edition = "2024"
 description = "A pure-Rust proxy core with Mihomo YAML import, multi-protocol outbounds, routing, DNS, and Clash API"
 
@@ -9,6 +9,7 @@ aes = "0.8"
 aes-gcm = "0.10"
 base64 = "0.22"
 blake2 = "0.10"
+blake3 = "1"
 bytes = "1"
 chacha20poly1305 = "0.10"
 crc32fast = "1"

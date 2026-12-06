@@ -14,6 +14,8 @@ use crate::route::Target;
 pub struct QuicBiStream {
     pub send: SendStream,
     pub recv: RecvStream,
+    // Keep HTTP/3 control stream alive (dropping it sends FIN -> H3_CLOSED_CRITICAL_STREAM!)
+    pub _ctrl_send: Option<SendStream>,
     // Keep endpoint & connection alive for the lifetime of the stream
     pub _conn: quinn::Connection,
     pub _endpoint: Endpoint,
@@ -93,9 +95,35 @@ pub async fn dial_quic(
     Ok((endpoint, conn))
 }
 
+pub fn pick_hy2_port(port: u16, ports: Option<&str>) -> u16 {
+    if port > 0 {
+        return port;
+    }
+    if let Some(raw) = ports {
+        for part in raw.split(',') {
+            let p = part.trim();
+            if let Some((start, end)) = p.split_once('-')
+                && let (Ok(s), Ok(e)) = (start.trim().parse::<u16>(), end.trim().parse::<u16>())
+                && s > 0
+                && e >= s
+            {
+                let span = u32::from(e - s) + 1;
+                return s + (rand::random::<u32>() % span) as u16;
+            }
+            if let Ok(single) = p.parse::<u16>()
+                && single > 0
+            {
+                return single;
+            }
+        }
+    }
+    443
+}
+
 pub async fn connect_hysteria2(
     server: &str,
     port: u16,
+    ports: Option<&str>,
     password: &str,
     sni: Option<&str>,
     skip_cert_verify: bool,
@@ -103,6 +131,7 @@ pub async fn connect_hysteria2(
     target: &Target,
     dns: &DnsResolver,
 ) -> io::Result<BoxStream> {
+    let actual_port = pick_hy2_port(port, ports);
     let effective_alpn = if alpn.is_empty() {
         vec!["h3".to_owned()]
     } else {
@@ -110,7 +139,7 @@ pub async fn connect_hysteria2(
     };
     let (endpoint, conn) = dial_quic(
         server,
-        port,
+        actual_port,
         sni,
         skip_cert_verify,
         &effective_alpn,
@@ -119,6 +148,7 @@ pub async fn connect_hysteria2(
     .await?;
 
     // 1. Open HTTP/3 control stream (type 0x00) + empty SETTINGS frame (0x04, 0x00)
+    // MUST stay open for the entire connection lifetime (RFC 9114 Section 6.2.1)
     let mut ctrl_send = conn
         .open_uni()
         .await
@@ -137,12 +167,12 @@ pub async fn connect_hysteria2(
         .finish()
         .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("Hysteria2 auth finish: {e}")))?;
 
-    // Read HTTP/3 auth response (expect H3 HEADERS frame containing status 233)
+    // Read HTTP/3 auth response (expect H3 HEADERS frame with status 233, plain or Huffman-encoded)
     let resp_bytes = auth_recv
         .read_to_end(4096)
         .await
         .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("Hysteria2 auth read: {e}")))?;
-    if !resp_bytes.windows(3).any(|w| w == b"233") {
+    if !is_hysteria2_auth_ok(&resp_bytes) {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "Hysteria2 authentication rejected (expected HTTP/3 status 233)",
@@ -190,9 +220,23 @@ pub async fn connect_hysteria2(
     Ok(Box::new(QuicBiStream {
         send,
         recv,
+        _ctrl_send: Some(ctrl_send),
         _conn: conn,
         _endpoint: endpoint,
     }))
+}
+
+/// Check if an HTTP/3 HEADERS response indicates Hysteria2 status 233 (plain ASCII or HPACK/QPACK Huffman).
+/// In RFC 7541 Huffman table: '2' = 00010 (5 bits), '3' = 00011 (5 bits), '3' = 00011 (5 bits), pad 1 -> 0x10 0xc7.
+fn is_hysteria2_auth_ok(resp: &[u8]) -> bool {
+    if resp.len() < 4 || resp[0] != 0x01 {
+        return false;
+    }
+    // Plain ASCII "233" or RFC 7541 Huffman("233") = [0x10, 0xc7] or hysteria-udp header present
+    resp.windows(3).any(|w| w == b"233")
+        || resp.windows(2).any(|w| w == [0x10, 0xc7])
+        || resp.windows(12).any(|w| w == b"hysteria-udp")
+        || resp.windows(14).any(|w| w == b"hysteria-cc-rx")
 }
 
 fn build_h3_auth_frame(password: &str) -> Vec<u8> {

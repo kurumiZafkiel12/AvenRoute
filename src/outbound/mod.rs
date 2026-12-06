@@ -279,7 +279,31 @@ impl OutboundManager {
         }
     }
 
+    async fn dial_transport(&self, cfg: &ProxyConfig, depth: usize) -> io::Result<BoxStream> {
+        if let Some(dialer) = cfg.dialer_proxy.as_deref().filter(|s| !s.trim().is_empty()) {
+            if depth >= MAX_GROUP_DEPTH {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "dialer-proxy chain depth exceeded",
+                ));
+            }
+            let hop_target = Target::new(&cfg.server, cfg.port)?;
+            return Box::pin(self.connect_with_depth(dialer, &hop_target, depth + 1)).await;
+        }
+        let tcp = tls::connect_tcp(&cfg.server, cfg.port, &self.dns).await?;
+        Ok(Box::new(tcp))
+    }
+
     pub async fn connect(&self, name: &str, target: &Target) -> io::Result<BoxStream> {
+        self.connect_with_depth(name, target, 0).await
+    }
+
+    async fn connect_with_depth(
+        &self,
+        name: &str,
+        target: &Target,
+        depth: usize,
+    ) -> io::Result<BoxStream> {
         let leaf_name = self.resolve_leaf_name(name);
         let entry = self.lookup_entry(&leaf_name).ok_or_else(|| {
             io::Error::new(
@@ -300,7 +324,7 @@ impl OutboundManager {
                 io::ErrorKind::Unsupported,
                 format!("outbound `{leaf_name}` uses unsupported protocol `{kind}`"),
             )),
-            OutboundEntry::Proxy(cfg) => self.connect_proxy(cfg, target).await,
+            OutboundEntry::Proxy(cfg) => self.connect_proxy(cfg, target, depth).await,
             OutboundEntry::Group(_) => Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("proxy group cycle detected at `{leaf_name}`"),
@@ -308,7 +332,12 @@ impl OutboundManager {
         }
     }
 
-    async fn connect_proxy(&self, cfg: &ProxyConfig, target: &Target) -> io::Result<BoxStream> {
+    async fn connect_proxy(
+        &self,
+        cfg: &ProxyConfig,
+        target: &Target,
+        depth: usize,
+    ) -> io::Result<BoxStream> {
         let ptype = cfg.proxy_type.trim().to_ascii_lowercase();
         match ptype.as_str() {
             "socks5" | "socks" => {
@@ -344,23 +373,17 @@ impl OutboundManager {
                 let password = cfg.password.as_deref().ok_or_else(|| {
                     io::Error::new(io::ErrorKind::InvalidInput, "SS proxy missing `password`")
                 })?;
-                shadowsocks::connect_shadowsocks(
-                    &cfg.server,
-                    cfg.port,
-                    cipher,
-                    password,
-                    target,
-                    &self.dns,
-                )
-                .await
+                let base = self.dial_transport(cfg, depth).await?;
+                shadowsocks::connect_shadowsocks_over(base, cipher, password, target).await
             }
             "trojan" => {
                 let password = cfg.password.as_deref().ok_or_else(|| {
                     io::Error::new(io::ErrorKind::InvalidInput, "Trojan proxy missing `password`")
                 })?;
-                trojan::connect_trojan(
+                let base = self.dial_transport(cfg, depth).await?;
+                trojan::connect_trojan_over(
+                    base,
                     &cfg.server,
-                    cfg.port,
                     password,
                     cfg.sni.as_deref(),
                     cfg.skip_cert_verify,
@@ -369,7 +392,6 @@ impl OutboundManager {
                     cfg.ws_opts.as_ref(),
                     cfg.grpc_opts.as_ref(),
                     target,
-                    &self.dns,
                 )
                 .await
             }
@@ -377,9 +399,10 @@ impl OutboundManager {
                 let uuid = cfg.uuid.as_deref().ok_or_else(|| {
                     io::Error::new(io::ErrorKind::InvalidInput, "VLESS proxy missing `uuid`")
                 })?;
-                vless::connect_vless(
+                let base = self.dial_transport(cfg, depth).await?;
+                vless::connect_vless_over(
+                    base,
                     &cfg.server,
-                    cfg.port,
                     uuid,
                     cfg.tls.unwrap_or(false),
                     cfg.sni.as_deref(),
@@ -390,7 +413,6 @@ impl OutboundManager {
                     cfg.grpc_opts.as_ref(),
                     cfg.reality_opts.as_ref(),
                     target,
-                    &self.dns,
                 )
                 .await
             }
@@ -425,6 +447,7 @@ impl OutboundManager {
                 hysteria2::connect_hysteria2(
                     &cfg.server,
                     cfg.port,
+                    cfg.ports.as_deref(),
                     password,
                     cfg.sni.as_deref(),
                     cfg.skip_cert_verify,

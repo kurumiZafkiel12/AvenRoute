@@ -179,6 +179,7 @@ async fn handle_client(mut stream: TcpStream, state: Arc<ApiState>) -> io::Resul
                 {
                     Ok(delay) => write_json(&mut stream, 200, &json!({ "delay": delay })).await,
                     Err(err) => {
+                        eprintln!("[delay] `{name}` failed: {err}");
                         write_json(&mut stream, 504, &json!({ "message": err.to_string() })).await
                     }
                 }

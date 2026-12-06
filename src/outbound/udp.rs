@@ -101,10 +101,7 @@ fn evp_key(password: &[u8], key_len: usize) -> Vec<u8> {
 }
 
 fn cipher_key_len(cipher: SsCipher) -> usize {
-    match cipher {
-        SsCipher::Aes128Gcm => 16,
-        SsCipher::Aes256Gcm | SsCipher::ChaCha20Poly1305 => 32,
-    }
+    cipher.key_len()
 }
 
 pub fn seal_ss_udp_packet(
@@ -128,15 +125,17 @@ pub fn seal_ss_udp_packet(
 
     let nonce = [0u8; 12];
     match cipher {
-        SsCipher::Aes128Gcm => Aes128Gcm::new_from_slice(&subkey)
+        SsCipher::Aes128Gcm | SsCipher::Blake3Aes128Gcm => Aes128Gcm::new_from_slice(&subkey)
             .unwrap()
             .encrypt_in_place((&nonce).into(), b"", &mut plain),
-        SsCipher::Aes256Gcm => Aes256Gcm::new_from_slice(&subkey)
+        SsCipher::Aes256Gcm | SsCipher::Blake3Aes256Gcm => Aes256Gcm::new_from_slice(&subkey)
             .unwrap()
             .encrypt_in_place((&nonce).into(), b"", &mut plain),
-        SsCipher::ChaCha20Poly1305 => ChaCha20Poly1305::new_from_slice(&subkey)
-            .unwrap()
-            .encrypt_in_place((&nonce).into(), b"", &mut plain),
+        SsCipher::ChaCha20Poly1305 | SsCipher::Blake3ChaCha20Poly1305 => {
+            ChaCha20Poly1305::new_from_slice(&subkey)
+                .unwrap()
+                .encrypt_in_place((&nonce).into(), b"", &mut plain)
+        }
     }
     .map_err(|_| io::Error::new(io::ErrorKind::Other, "SS UDP encrypt failed"))?;
 
@@ -164,15 +163,17 @@ pub fn open_ss_udp_packet(
     let mut plain = packet[key_len..].to_vec();
     let nonce = [0u8; 12];
     match cipher {
-        SsCipher::Aes128Gcm => Aes128Gcm::new_from_slice(&subkey)
+        SsCipher::Aes128Gcm | SsCipher::Blake3Aes128Gcm => Aes128Gcm::new_from_slice(&subkey)
             .unwrap()
             .decrypt_in_place((&nonce).into(), b"", &mut plain),
-        SsCipher::Aes256Gcm => Aes256Gcm::new_from_slice(&subkey)
+        SsCipher::Aes256Gcm | SsCipher::Blake3Aes256Gcm => Aes256Gcm::new_from_slice(&subkey)
             .unwrap()
             .decrypt_in_place((&nonce).into(), b"", &mut plain),
-        SsCipher::ChaCha20Poly1305 => ChaCha20Poly1305::new_from_slice(&subkey)
-            .unwrap()
-            .decrypt_in_place((&nonce).into(), b"", &mut plain),
+        SsCipher::ChaCha20Poly1305 | SsCipher::Blake3ChaCha20Poly1305 => {
+            ChaCha20Poly1305::new_from_slice(&subkey)
+                .unwrap()
+                .decrypt_in_place((&nonce).into(), b"", &mut plain)
+        }
     }
     .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "SS UDP decrypt failed"))?;
 
