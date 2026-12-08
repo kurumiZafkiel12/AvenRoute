@@ -5,6 +5,8 @@ use std::sync::{Arc, RwLock};
 
 #[cfg(any(windows, test))]
 mod tcp;
+#[cfg(any(windows, test))]
+mod sniff;
 
 use crate::config::TunConfig;
 use crate::route::Router;
@@ -89,7 +91,7 @@ pub async fn start_tun(cfg: TunConfig, router: Arc<RwLock<Arc<Router>>>) -> io::
     use std::process::Command;
     use std::task::Poll;
     use std::time::Duration;
-    use tokio::io::copy_bidirectional;
+    use tokio::io::{AsyncWriteExt, copy_bidirectional};
     use tokio::sync::{Semaphore, mpsc};
     use tokio::time::{Instant, sleep, timeout};
 
@@ -192,13 +194,29 @@ pub async fn start_tun(cfg: TunConfig, router: Arc<RwLock<Arc<Router>>>) -> io::
                     let Ok(target) = Target::new(&dest.ip().to_string(), dest.port()) else {
                         return;
                     };
-                    let (outbound, effective, _) = router.decide(&target).await;
+                    let (host, prefix) = if cfg.sniff_tcp
+                        && router.outbounds().dns().lookup_fake_ip((*dest.ip()).into()).is_none()
+                    {
+                        match sniff::read_prefix(&mut client).await {
+                            Ok(result) => result,
+                            Err(_) => return,
+                        }
+                    } else {
+                        (None, Vec::new())
+                    };
+                    let sniffed = host.as_deref().and_then(|name| Target::new(name, dest.port()).ok());
+                    let (outbound, effective, _) = router.decide_with_domain(&target, sniffed.as_ref()).await;
                     let Ok(Ok(mut upstream)) = timeout(
                         Duration::from_secs(15),
                         router.outbounds().connect(&outbound, &effective),
                     ).await else {
                         return;
                     };
+                    if !prefix.is_empty()
+                        && !matches!(timeout(Duration::from_secs(15), upstream.write_all(&prefix)).await, Ok(Ok(())))
+                    {
+                        return;
+                    }
                     let _ = copy_bidirectional(&mut client, &mut upstream).await;
                 }).abort_handle()
             }, |raw| send_packet(&session, &raw));

@@ -7,10 +7,11 @@ use http::uri::{Authority, PathAndQuery};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::time::timeout;
 
-use crate::config::{GrpcOpts, ProxyConfig, WsOpts};
+use crate::config::{GrpcOpts, ProxyConfig, WsOpts, XHttpOpts};
 
 use super::grpc::wrap_grpc;
 use super::tls::{BoxStream, wrap_ws};
+use super::xhttp::wrap_xhttp;
 
 const HEADER_LIMIT: usize = 16 * 1024;
 const UPGRADE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -21,6 +22,10 @@ pub(super) enum Transport<'a> {
     WebSocket(Option<&'a WsOpts>),
     Grpc(Option<&'a GrpcOpts>),
     HttpUpgrade(Option<&'a WsOpts>),
+    XHttp {
+        options: Option<&'a XHttpOpts>,
+        tls: bool,
+    },
 }
 
 impl<'a> Transport<'a> {
@@ -33,6 +38,16 @@ impl<'a> Transport<'a> {
             "ws" => Ok(Self::WebSocket(opts)),
             "grpc" => Ok(Self::Grpc(cfg.grpc_opts.as_ref())),
             "httpupgrade" => Ok(Self::HttpUpgrade(opts)),
+            "xhttp" | "splithttp" => Ok(Self::XHttp {
+                options: cfg.xhttp_opts.as_ref(),
+                tls: cfg.proxy_type.trim().eq_ignore_ascii_case("trojan")
+                    || cfg.tls.unwrap_or(false)
+                    || cfg
+                        .reality_opts
+                        .as_ref()
+                        .and_then(|opts| opts.public_key.as_ref())
+                        .is_some(),
+            }),
             _ => Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 format!("unsupported outbound transport `{network}`"),
@@ -51,6 +66,15 @@ impl<'a> Transport<'a> {
                 }
                 Ok(Cow::Owned(vec!["http/1.1".to_owned()]))
             }
+            Self::XHttp { .. } => {
+                if !configured.is_empty() && !configured.iter().any(|proto| proto == "h2") {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "XHTTP currently requires HTTP/2 ALPN",
+                    ));
+                }
+                Ok(Cow::Owned(vec!["h2".to_owned()]))
+            }
             Self::Grpc(_) if configured.is_empty() => Ok(Cow::Owned(vec!["h2".to_owned()])),
             _ => Ok(Cow::Borrowed(configured)),
         }
@@ -59,6 +83,7 @@ impl<'a> Transport<'a> {
     pub(super) async fn wrap(self, stream: BoxStream, server_name: &str) -> io::Result<BoxStream> {
         match self {
             Self::Tcp => Ok(stream),
+            Self::XHttp { options, tls } => wrap_xhttp(stream, server_name, options, tls).await,
             Self::Grpc(opts) => {
                 let service = opts
                     .and_then(|opts| opts.grpc_service_name.as_deref())

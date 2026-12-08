@@ -298,7 +298,11 @@ async fn reload_router_from_path(
         base_dir,
     )
     .await;
-    let dns = Arc::new(DnsResolver::new(&cfg.dns));
+    let dns = Arc::new(DnsResolver::with_domain_sets(
+        &cfg.dns,
+        &providers.rule_sets,
+        base_dir,
+    ));
     let geoip = Arc::new(GeoIpDb::load(cfg.mmdb_path.as_deref(), base_dir));
     let global_target = if cfg
         .proxy_groups
@@ -328,6 +332,7 @@ async fn reload_router_from_path(
         geoip,
     ));
     let mut warnings = cfg.warnings;
+    warnings.extend(dns.warnings.clone());
     warnings.extend(providers.warnings);
     warnings.extend(outbounds.warnings.clone());
     warnings.extend(router.warnings.clone());

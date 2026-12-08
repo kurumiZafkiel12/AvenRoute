@@ -54,6 +54,8 @@ pub struct TunConfig {
     pub mtu: Option<u16>,
     #[serde(default, rename = "dns-hijack")]
     pub dns_hijack: Vec<String>,
+    #[serde(default, rename = "sniff-tcp")]
+    pub sniff_tcp: bool,
 }
 
 #[allow(dead_code)]
@@ -95,6 +97,22 @@ pub enum RawRule {
     Mihomo(String),
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum DnsPolicyServers {
+    One(String),
+    Many(Vec<String>),
+}
+
+impl DnsPolicyServers {
+    pub fn as_slice(&self) -> &[String] {
+        match self {
+            Self::One(server) => std::slice::from_ref(server),
+            Self::Many(servers) => servers,
+        }
+    }
+}
+
 #[allow(dead_code)]
 #[derive(Debug, Clone, Deserialize, Default)]
 pub struct DnsConfig {
@@ -114,6 +132,10 @@ pub struct DnsConfig {
     pub nameserver: Vec<String>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub fallback: Vec<String>,
+    #[serde(default, rename = "nameserver-policy", deserialize_with = "deserialize_null_default")]
+    pub nameserver_policy: BTreeMap<String, DnsPolicyServers>,
+    #[serde(default, rename = "geosite-path")]
+    pub geosite_path: Option<String>,
 }
 
 #[allow(dead_code)]
@@ -125,6 +147,20 @@ pub struct WsOpts {
     pub host: Option<String>,
     #[serde(default, rename = "v2ray-http-upgrade")]
     pub http_upgrade: bool,
+    #[serde(default, deserialize_with = "deserialize_string_map")]
+    pub headers: HashMap<String, String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct XHttpOpts {
+    #[serde(default)]
+    pub host: Option<String>,
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub mode: Option<String>,
+    #[serde(default, rename = "x-padding-bytes", deserialize_with = "deserialize_port_opt")]
+    pub padding: Option<u16>,
     #[serde(default, deserialize_with = "deserialize_string_map")]
     pub headers: HashMap<String, String>,
 }
@@ -177,10 +213,16 @@ pub struct ProxyConfig {
     pub ws_opts: Option<WsOpts>,
     #[serde(default, rename = "grpc-opts")]
     pub grpc_opts: Option<GrpcOpts>,
+    #[serde(default, rename = "xhttp-opts", alias = "splithttp-opts")]
+    pub xhttp_opts: Option<XHttpOpts>,
     #[serde(default, rename = "reality-opts")]
     pub reality_opts: Option<RealityOpts>,
     #[serde(default)]
     pub udp: Option<bool>,
+    #[serde(default, rename = "packet-encoding")]
+    pub packet_encoding: Option<String>,
+    #[serde(default)]
+    pub mux: bool,
     #[serde(default)]
     pub flow: Option<String>,
     #[serde(default, rename = "client-fingerprint")]
@@ -827,6 +869,12 @@ fn parse_singbox_json(content: &str) -> io::Result<AppConfig> {
                     } else {
                         None
                     };
+                    let xhttp_opts = if matches!(net_type.as_deref(), Some("xhttp" | "splithttp")) {
+                        Some(serde_json::from_value::<XHttpOpts>(transport.unwrap().clone())
+                            .map_err(io::Error::other)?)
+                    } else {
+                        None
+                    };
                     let grpc_opts = if net_type.as_deref() == Some("grpc") {
                         Some(GrpcOpts {
                             grpc_service_name: transport
@@ -867,10 +915,17 @@ fn parse_singbox_json(content: &str) -> io::Result<AppConfig> {
                         network: net_type,
                         ws_opts,
                         grpc_opts,
+                        xhttp_opts,
                         reality_opts,
                         udp: Some(true),
+                        packet_encoding: ob.get("packet_encoding").and_then(|v| v.as_str()).map(str::to_owned),
+                        mux: ob.get("mux").and_then(|value| value.as_bool()).unwrap_or(false),
                         flow: ob.get("flow").and_then(|v| v.as_str()).map(str::to_owned),
-                        client_fingerprint: None,
+                        client_fingerprint: tls_obj
+                            .and_then(|tls| tls.get("utls"))
+                            .filter(|utls| utls.get("enabled").and_then(|value| value.as_bool()) == Some(true))
+                            .and_then(|utls| utls.get("fingerprint"))
+                            .and_then(|value| value.as_str()).map(str::to_owned),
                         alter_id: Some(0),
                         up: None,
                         down: None,

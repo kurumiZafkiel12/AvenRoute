@@ -39,10 +39,10 @@ With no arguments, AvenRoute starts with the built-in example TOML configuration
 - **Protocols**:
   - `socks5`, `http` / `https`
   - `ss` / `shadowsocks` (AEAD: `aes-128-gcm`, `aes-256-gcm`, `chacha20-ietf-poly1305`)
-  - `vmess` (AEAD: `auto` / `aes-128-gcm` / `chacha20-poly1305` / `none`, TCP / TLS / WS / gRPC / HTTPUpgrade)
-  - `trojan` (TLS + optional WS / gRPC / HTTPUpgrade)
+  - `vmess` (AEAD: `auto` / `aes-128-gcm` / `chacha20-poly1305` / `none`, TCP / TLS / WS / gRPC / HTTPUpgrade / XHTTP)
+  - `trojan` (TLS + optional WS / gRPC / HTTPUpgrade / XHTTP)
   - `anytls` (TCP, UDP-over-TCP v2, and TLS session reuse. Configure `server`, `port`, `password`, and optional `sni`.)
-  - `vless` (TCP / TLS / **XTLS Reality** + optional WS / **gRPC** / HTTPUpgrade)
+  - `vless` (TCP / TLS / **XTLS Reality** + optional WS / **gRPC** / HTTPUpgrade / XHTTP)
   - `hysteria2` / `hy2` (pure-Rust QUIC via `quinn`, HTTP/3 `/auth` + TCP stream framing)
   - `tuic` (TUIC v5 over pure-Rust QUIC via `quinn`, TLS keying material auth + Connect)
   - `wireguard` / `wg` (pure-Rust Noise_IKpsk2 + `smoltcp` userspace IP/TCP stack, no kernel driver required)
@@ -51,9 +51,15 @@ With no arguments, AvenRoute starts with the built-in example TOML configuration
 
 For HTTPUpgrade, use `network: httpupgrade` with `httpupgrade-opts` for `host`, `path` and additional `headers`. Mihomo profiles can also use `network: ws` with `ws-opts.v2ray-http-upgrade: true`.
 
+XHTTP supports HTTP/2 over TLS or cleartext HTTP/2. Use `network: xhttp` and `xhttp-opts` with `host`, `path`, and `mode` (`packet-up`, `stream-up`, or `stream-one`). `auto` selects `packet-up`. HTTP/1.1, HTTP/3, separate download settings, and custom upstream padding layouts are currently outside this implementation.
+
+VMess supports standard UDP packets with `udp: true`. Set `mux: true` on a VMess node to carry multiple TCP connections on a shared Mux.Cool session. VMess UDP keeps its own sessions and supports standard datagrams up to 8174 bytes. XUDP and packet address encoding are outside this implementation.
+
+For REALITY outbounds, `client-fingerprint: chrome` or `chrome102` selects a Chrome 102 ClientHello profile. `native` retains the default REALITY ClientHello.
+
 ### Windows TUN
 
-A Wintun adapter can forward IPv4 TCP and UDP packets through the routing rules. Enable `tun.enable` with `wintun.dll` beside the executable and run with administrator privileges. System routes must direct the desired traffic to the adapter and keep outbound connections on their physical route.
+A Wintun adapter can forward IPv4 TCP and UDP packets through the routing rules. Enable `tun.enable` with `wintun.dll` beside the executable and run with administrator privileges. System routes must direct the desired traffic to the adapter and keep outbound connections on their physical route. Enable `tun.sniff-tcp` to use HTTP/1 Host and TLS SNI for domain rules. The destination IP and received bytes are preserved. Existing Fake-IP mappings take priority. The optional lookup reads up to 16 KiB for up to 350 ms.
 
 ### Routing & Providers
 - **Rule Engine**: `DOMAIN` (O(1) hash map), `DOMAIN-SUFFIX` (reversed-label suffix trie), `DOMAIN-KEYWORD`, `DOMAIN-REGEX`, `IP-CIDR` / `IP-CIDR6` (with `no-resolve`), `DST-PORT`, `GEOIP` (MaxMind `Country.mmdb`), `RULE-SET`, and `MATCH`.
@@ -62,7 +68,9 @@ A Wintun adapter can forward IPv4 TCP and UDP packets through the routing rules.
 - **Providers**: `proxy-providers` and `rule-providers` (`file` and `http` with local cache fallback; `domain`, `ipcidr`, and `classical` behaviors).
 
 ### DNS & Clash External Controller API
-- **Built-in DNS (`dns`)**: UDP and DoH (`https://...`) upstreams with in-memory TTL cache, plus Fake-IP mapping (`enhanced-mode: fake-ip`, `fake-ip-range`, `fake-ip-filter`).
+- **Built-in DNS (`dns`)**: UDP, DoH (`https://...`), DoT (`tls://...`), and DoQ (`quic://...`) upstreams with in-memory TTL cache, plus Fake-IP mapping (`enhanced-mode: fake-ip`, `fake-ip-range`, `fake-ip-filter`).
+  - `nameserver-policy` accepts exact domains, one-level wildcards such as `*.example.com`, and domain suffixes such as `+.example.com`. It also accepts `rule-set:provider-name` for domain rules in a provider and `geosite:category` when `dns.geosite-path` points to a local V2Ray-format `geosite.dat`. Set each value to one server or a list of servers. A matched query stays within its policy list even on failure.
+  - DoT and DoQ use certificate verification and port 853 by default. Numeric UDP entries in `default-nameserver` bootstrap their server hostnames. When those entries are absent, the system resolver can resolve the upstream hostname. Use `system` explicitly in a policy or upstream list if desired.
 - **External Controller (`external-controller` + `secret`)**: CORS-enabled Clash RESTful API compatible with MetaCubeXD / Yacd:
   - `GET /version`
   - `GET /configs`, `PATCH /configs`

@@ -272,6 +272,15 @@ impl Router {
 
     /// Evaluate routing rules and return (outbound_name, effective_target, resolved_direct_addrs).
     pub async fn decide(&self, target: &Target) -> (String, Target, Option<Vec<SocketAddr>>) {
+        self.decide_with_domain(target, None).await
+    }
+
+    // TLS SNI and HTTP Host inform domain rules while keeping the original destination IP.
+    pub(crate) async fn decide_with_domain(
+        &self,
+        target: &Target,
+        sniffed: Option<&Target>,
+    ) -> (String, Target, Option<Vec<SocketAddr>>) {
         // Fake-IP reverse lookup: restore original domain name if client dialed a Fake-IP
         let effective_target = if let Some(ip) = target.ip()
             && let Some(real_domain) = self.outbounds.dns().lookup_fake_ip(ip)
@@ -288,7 +297,9 @@ impl Router {
             RouteMode::Rule => {}
         }
 
-        let host = effective_target.domain_name();
+        let host = effective_target
+            .domain_name()
+            .or_else(|| sniffed.and_then(Target::domain_name));
         let port = effective_target.port();
         let mut cached_ips: Option<Vec<SocketAddr>> = effective_target
             .ip()

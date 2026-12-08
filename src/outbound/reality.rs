@@ -208,9 +208,10 @@ pub async fn connect_reality(
     public_key_b64: &str,
     short_id_hex: Option<&str>,
     alpn: &[String],
+    fingerprint: Option<&str>,
 ) -> io::Result<BoxStream> {
     Ok(Box::new(
-        connect_reality_stream(stream, sni, public_key_b64, short_id_hex, alpn).await?,
+        connect_reality_stream(stream, sni, public_key_b64, short_id_hex, alpn, fingerprint).await?,
     ))
 }
 
@@ -220,6 +221,7 @@ pub(super) async fn connect_reality_stream(
     public_key_b64: &str,
     short_id_hex: Option<&str>,
     alpn: &[String],
+    fingerprint: Option<&str>,
 ) -> io::Result<RealityTlsStream> {
     let server_static_pub = PublicKey::from(decode_reality_pubkey(public_key_b64)?);
     let short_id = decode_short_id(short_id_hex)?;
@@ -244,6 +246,7 @@ pub(super) async fn connect_reality_stream(
         &short_id,
         sni,
         alpn,
+        fingerprint,
     )?;
 
     let mut ch_record = Vec::with_capacity(5 + client_hello_hs.len());
@@ -452,82 +455,153 @@ pub(super) async fn connect_reality_stream(
     })
 }
 
-pub fn build_reality_client_hello(
+fn extension(bytes: &mut Vec<u8>, id: u16, content: &[u8]) {
+    bytes.extend_from_slice(&id.to_be_bytes());
+    bytes.extend_from_slice(&(content.len() as u16).to_be_bytes());
+    bytes.extend_from_slice(content);
+}
+
+fn vector16(bytes: &mut Vec<u8>, values: &[u16]) {
+    bytes.extend_from_slice(&((values.len() * 2) as u16).to_be_bytes());
+    for value in values {
+        bytes.extend_from_slice(&value.to_be_bytes());
+    }
+}
+
+fn name_extension(exts: &mut Vec<u8>, sni: &str) {
+    if !sni.is_empty() {
+        let mut entry = Vec::with_capacity(5 + sni.len());
+        entry.extend_from_slice(&((3 + sni.len()) as u16).to_be_bytes());
+        entry.push(0);
+        entry.extend_from_slice(&(sni.len() as u16).to_be_bytes());
+        entry.extend_from_slice(sni.as_bytes());
+        extension(exts, 0, &entry);
+    }
+}
+
+fn alpn_extension(exts: &mut Vec<u8>, protocols: &[String]) {
+    let mut list = vec![0, 0];
+    for protocol in protocols {
+        list.push(protocol.len() as u8);
+        list.extend_from_slice(protocol.as_bytes());
+    }
+    if list.len() > 2 {
+        let n = (list.len() - 2) as u16;
+        list[..2].copy_from_slice(&n.to_be_bytes());
+        extension(exts, 16, &list);
+    }
+}
+
+fn key_share(exts: &mut Vec<u8>, grease: Option<u16>, public: &[u8; 32]) {
+    let mut shares = Vec::with_capacity(43);
+    shares.extend_from_slice(&(if grease.is_some() { 41u16 } else { 36 }).to_be_bytes());
+    if let Some(group) = grease {
+        shares.extend_from_slice(&group.to_be_bytes());
+        shares.extend_from_slice(&[0, 1, 0]);
+    }
+    shares.extend_from_slice(&[0, 29, 0, 32]);
+    shares.extend_from_slice(public);
+    extension(exts, 51, &shares);
+}
+
+fn grease(nibble: u8) -> u16 {
+    u16::from(nibble & 15) * 0x1010 + 0x0a0a
+}
+
+fn chrome_extensions(exts: &mut Vec<u8>, sni: &str, alpn: &[String], public: &[u8; 32]) {
+    let random: [u8; 4] = rand::random();
+    let group = grease(random[0]);
+    let version = grease(random[1]);
+    let first = grease(random[2]);
+    let second = grease(if grease(random[3]) == first { random[3] ^ 1 } else { random[3] });
+    extension(exts, first, &[]);
+    name_extension(exts, sni);
+    extension(exts, 23, &[]);
+    extension(exts, 0xff01, &[0]);
+    let mut groups = Vec::new();
+    vector16(&mut groups, &[group, 29, 23, 24]);
+    extension(exts, 10, &groups);
+    extension(exts, 11, &[1, 0]);
+    extension(exts, 35, &[]);
+    alpn_extension(exts, alpn);
+    extension(exts, 5, &[1, 0, 0, 0, 0]);
+    let mut signatures = Vec::new();
+    vector16(&mut signatures, &[0x0403, 0x0804, 0x0401, 0x0503, 0x0805, 0x0501, 0x0806, 0x0601]);
+    extension(exts, 13, &signatures);
+    extension(exts, 18, &[]);
+    key_share(exts, Some(group), public);
+    extension(exts, 45, &[1, 1]);
+    let [hi, lo] = version.to_be_bytes();
+    extension(exts, 43, &[6, hi, lo, 3, 4, 3, 3]);
+    extension(exts, 27, &[2, 0, 2]); // Brotli certificate compression advertisement.
+    if alpn.iter().any(|proto| proto == "h2") {
+        extension(exts, 0x4469, &[0, 3, 2, b'h', b'2']);
+    }
+    extension(exts, second, &[0]);
+}
+
+fn build_reality_client_hello(
     client_random: &[u8; 32],
     eph_pub: &[u8; 32],
     reality_shared: &[u8; 32],
     short_id: &[u8; 8],
     sni: &str,
     alpn: &[String],
+    fingerprint: Option<&str>,
 ) -> io::Result<(Vec<u8>, [u8; 32])> {
-    // Derive the full REALITY AES-256 authentication key.
+    let chrome = match fingerprint.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        None | Some("" | "auto" | "native") => false,
+        Some("chrome" | "chrome102") => true,
+        Some(_) => return Err(io::Error::new(io::ErrorKind::Unsupported, "unsupported REALITY client-fingerprint")),
+    };
+    let defaults = ["h2".to_owned(), "http/1.1".to_owned()];
+    let alpn = if chrome && alpn.is_empty() { &defaults[..] } else { alpn };
+    if sni.len() > 253
+        || alpn.iter().any(|proto| proto.is_empty() || proto.len() > 255)
+        || alpn.iter().map(|proto| proto.len() + 1).sum::<usize>() > 4096
+    {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid REALITY SNI or ALPN length"));
+    }
     let hk = Hkdf::<Sha256>::new(Some(&client_random[..20]), reality_shared);
     let mut auth_key = [0u8; 32];
     hk.expand(b"REALITY", &mut auth_key)
-        .map_err(|_| io::Error::new(io::ErrorKind::Other, "Reality HKDF expand failed"))?;
+        .map_err(|_| io::Error::other("Reality HKDF expand failed"))?;
 
-    // Build ClientHello with 32-byte zero SessionID placeholder first (for AAD)
-    let mut body = Vec::with_capacity(256);
-    body.extend_from_slice(&[0x03, 0x03]); // legacy_version = TLS 1.2
+    let mut body = Vec::with_capacity(512);
+    body.extend_from_slice(&[3, 3]);
     body.extend_from_slice(client_random);
-    body.push(32); // session_id length
+    body.push(32);
     let session_id_offset_in_body = body.len();
-    body.extend_from_slice(&[0u8; 32]); // placeholder
+    body.extend_from_slice(&[0; 32]);
 
-    // Cipher suites (TLS 1.3)
-    let suites: [u16; 3] = [0x1301, 0x1302, 0x1303];
-    body.extend_from_slice(&((suites.len() * 2) as u16).to_be_bytes());
-    for s in suites {
-        body.extend_from_slice(&s.to_be_bytes());
+    if chrome {
+        vector16(&mut body, &[
+            grease(rand::random()), 0x1301, 0x1302, 0x1303, 0xc02b, 0xc02f, 0xc02c, 0xc030,
+            0xcca9, 0xcca8, 0xc013, 0xc014, 0x009c, 0x009d, 0x002f, 0x0035,
+        ]);
+    } else {
+        vector16(&mut body, &[0x1301, 0x1302, 0x1303]);
     }
-    body.extend_from_slice(&[0x01, 0x00]); // compression methods: null
+    body.extend_from_slice(&[1, 0]);
 
-    // Extensions
-    let mut exts = Vec::with_capacity(160);
-    // 1. SNI (0x0000)
-    if !sni.is_empty() {
-        let sni_bytes = sni.as_bytes();
-        let entry_len = 3 + sni_bytes.len();
-        let list_len = 2 + entry_len;
-        exts.extend_from_slice(&0x0000u16.to_be_bytes());
-        exts.extend_from_slice(&(list_len as u16).to_be_bytes());
-        exts.extend_from_slice(&(entry_len as u16).to_be_bytes());
-        exts.push(0x00); // host_name
-        exts.extend_from_slice(&(sni_bytes.len() as u16).to_be_bytes());
-        exts.extend_from_slice(sni_bytes);
-    }
-    // 2. Supported Groups (0x000a): x25519 (0x001d)
-    exts.extend_from_slice(&[0x00, 0x0a, 0x00, 0x04, 0x00, 0x02, 0x00, 0x1d]);
-    // 3. Signature Algorithms (0x000d)
-    let sig_algs: [u16; 6] = [0x0403, 0x0804, 0x0401, 0x0503, 0x0805, 0x0807];
-    exts.extend_from_slice(&0x000du16.to_be_bytes());
-    exts.extend_from_slice(&((2 + sig_algs.len() * 2) as u16).to_be_bytes());
-    exts.extend_from_slice(&((sig_algs.len() * 2) as u16).to_be_bytes());
-    for a in sig_algs {
-        exts.extend_from_slice(&a.to_be_bytes());
-    }
-    // 4. ALPN (0x0010)
-    if !alpn.is_empty() {
-        let mut alpn_list = Vec::new();
-        for proto in alpn {
-            alpn_list.push(proto.len() as u8);
-            alpn_list.extend_from_slice(proto.as_bytes());
+    let mut exts = Vec::with_capacity(256);
+    if chrome {
+        chrome_extensions(&mut exts, sni, alpn, eph_pub);
+        let size = 4 + body.len() + 2 + exts.len();
+        if (256..512).contains(&size) {
+            let padding = (512 - size).saturating_sub(4).max(1);
+            extension(&mut exts, 21, &vec![0; padding]);
         }
-        exts.extend_from_slice(&0x0010u16.to_be_bytes());
-        exts.extend_from_slice(&((2 + alpn_list.len()) as u16).to_be_bytes());
-        exts.extend_from_slice(&(alpn_list.len() as u16).to_be_bytes());
-        exts.extend_from_slice(&alpn_list);
+    } else {
+        name_extension(&mut exts, sni);
+        extension(&mut exts, 10, &[0, 2, 0, 29]);
+        let mut signatures = Vec::new();
+        vector16(&mut signatures, &[0x0403, 0x0804, 0x0401, 0x0503, 0x0805, 0x0807]);
+        extension(&mut exts, 13, &signatures);
+        alpn_extension(&mut exts, alpn);
+        extension(&mut exts, 43, &[2, 3, 4]);
+        key_share(&mut exts, None, eph_pub);
     }
-    // 5. Supported Versions (0x002b): TLS 1.3 (0x0304)
-    exts.extend_from_slice(&[0x00, 0x2b, 0x00, 0x03, 0x02, 0x03, 0x04]);
-    // 6. Key Share (0x0033): X25519
-    exts.extend_from_slice(&0x0033u16.to_be_bytes());
-    exts.extend_from_slice(&38u16.to_be_bytes());
-    exts.extend_from_slice(&36u16.to_be_bytes());
-    exts.extend_from_slice(&0x001du16.to_be_bytes());
-    exts.extend_from_slice(&32u16.to_be_bytes());
-    exts.extend_from_slice(eph_pub);
-
     body.extend_from_slice(&(exts.len() as u16).to_be_bytes());
     body.extend_from_slice(&exts);
 
@@ -1010,6 +1084,7 @@ mod tests {
             &short_id,
             "www.microsoft.com",
             &["h2".to_owned()],
+            Some("chrome102"),
         )
         .unwrap();
 
@@ -1017,6 +1092,18 @@ mod tests {
         let sid_offset = 4 + 2 + 32 + 1;
         let mut sid = hs[sid_offset..sid_offset + 32].to_vec();
         hs[sid_offset..sid_offset + 32].fill(0);
+
+        let suites_offset = sid_offset + 32;
+        assert_eq!(&hs[suites_offset..suites_offset + 2], &[0, 32]);
+        let grease_id = u16::from_be_bytes(hs[suites_offset + 2..suites_offset + 4].try_into().unwrap());
+        assert_eq!(grease_id & 0x0f0f, 0x0a0a);
+        assert_eq!(&hs[suites_offset + 4..suites_offset + 10], &[0x13, 1, 0x13, 2, 0x13, 3]);
+        let (native, _) = build_reality_client_hello(
+            &random, client_pub.as_bytes(), shared.as_bytes(), &short_id,
+            "www.microsoft.com", &["h2".to_owned()], None,
+        ).unwrap();
+        assert_eq!(&native[suites_offset..suites_offset + 4], &[0, 6, 0x13, 1]);
+        assert_ne!(native, hs);
 
         // Derive the server-side key independently; REALITY uses all 32 bytes.
         let mut server_key = [0; 32];

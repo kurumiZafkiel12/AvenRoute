@@ -13,9 +13,10 @@ use hmac::{Hmac, Mac};
 use md5::{Digest as Md5Digest, Md5};
 use rand::RngCore;
 use sha2::Sha256;
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use uuid::Uuid;
 
+use crate::config::ProxyConfig;
 use crate::dns::DnsResolver;
 use crate::outbound::tls::{BoxStream, connect_tcp, wrap_tls};
 use crate::route::Target;
@@ -26,6 +27,16 @@ const VMESS_MAGIC: &[u8] = b"c48619fe-8f02-49e0-b9e9-edf763e17e21";
 const KDF_SALT_CONST: &[u8] = b"VMess AEAD KDF";
 const MAX_CHUNK_SIZE: usize = 16384;
 const TAG_LEN: usize = 16;
+// The reference implementation encodes a UDP packet in a single 8 KiB buffer,
+// including the chunk length and AEAD tag.
+const MAX_DATAGRAM: usize = 8192 - 2 - TAG_LEN;
+
+#[derive(Clone, Copy)]
+enum Command {
+    Tcp = 1,
+    Udp = 2,
+    Mux = 3,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VmessSecurity {
@@ -426,7 +437,9 @@ impl AsyncWrite for VmessStream {
         framed.extend_from_slice(&chunk);
         this.write_buf = framed;
         this.write_pos = 0;
-        let _ = this.poll_flush_write(cx);
+        if let Poll::Ready(Err(error)) = this.poll_flush_write(cx) {
+            return Poll::Ready(Err(error));
+        }
         Poll::Ready(Ok(n))
     }
 
@@ -451,34 +464,93 @@ impl AsyncWrite for VmessStream {
     }
 }
 
+pub(super) fn encode_destination(header: &mut Vec<u8>, target: &Target) -> io::Result<()> {
+    header.extend_from_slice(&target.port().to_be_bytes());
+    match target.ip() {
+        Some(IpAddr::V4(ip)) => {
+            header.push(1);
+            header.extend_from_slice(&ip.octets());
+        }
+        Some(IpAddr::V6(ip)) => {
+            header.push(3);
+            header.extend_from_slice(&ip.octets());
+        }
+        None => {
+            let host = target.host_str();
+            let len = u8::try_from(host.len()).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidInput, "VMess hostname too long")
+            })?;
+            header.extend_from_slice(&[2, len]);
+            header.extend_from_slice(host.as_bytes());
+        }
+    }
+    Ok(())
+}
+
 pub(super) async fn connect_vmess(
-    server: &str,
-    port: u16,
-    uuid_str: &str,
-    cipher_name: Option<&str>,
-    use_tls: bool,
-    sni: Option<&str>,
-    skip_cert_verify: bool,
-    alpn: &[String],
-    transport: Transport<'_>,
+    cfg: &ProxyConfig,
     target: &Target,
     dns: &DnsResolver,
 ) -> io::Result<BoxStream> {
-    let uuid = Uuid::parse_str(uuid_str.trim())
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("invalid VMess UUID: {e}")))?;
-    let security = VmessSecurity::parse(cipher_name);
+    Ok(Box::new(open_session(cfg, (Command::Tcp, Some(target)), dns).await?))
+}
 
-    let tcp = connect_tcp(server, port, dns).await?;
-    let mut stream: BoxStream = Box::new(tcp);
-
-    let server_name = sni.unwrap_or(server);
-    let effective_alpn = transport.alpn(alpn)?;
-
-    if use_tls {
-        stream = wrap_tls(stream, server_name, skip_cert_verify, &effective_alpn).await?;
+pub(super) async fn exchange_udp(
+    cfg: &ProxyConfig,
+    target: &Target,
+    payload: &[u8],
+    dns: &DnsResolver,
+) -> io::Result<Vec<u8>> {
+    if cfg.udp == Some(false) {
+        return Err(io::Error::new(io::ErrorKind::Unsupported, "VMess UDP disabled"));
     }
+    if cfg.packet_encoding.as_deref().is_some_and(|encoding| {
+        let encoding = encoding.trim();
+        !encoding.is_empty() && !encoding.eq_ignore_ascii_case("none")
+    }) {
+        return Err(io::Error::new(io::ErrorKind::Unsupported, "unsupported VMess UDP packet encoding"));
+    }
+    if payload.is_empty() || payload.len() > MAX_DATAGRAM {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "VMess UDP datagram length out of range"));
+    }
+    let mut stream = open_session(cfg, (Command::Udp, Some(target)), dns).await?;
+    stream.write_all(payload).await?;
+    stream.flush().await?;
 
-    stream = transport.wrap(stream, server_name).await?;
+    // VMessStream returns at most one decrypted chunk in a read. A buffer large
+    // enough for every wire frame prevents splitting a response datagram.
+    let mut reply = vec![0; usize::from(u16::MAX)];
+    let n = stream.read(&mut reply).await?;
+    if n == 0 {
+        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "VMess UDP session closed without a reply"));
+    }
+    reply.truncate(n);
+    Ok(reply)
+}
+
+pub(super) async fn open_mux(cfg: &ProxyConfig, dns: &DnsResolver) -> io::Result<BoxStream> {
+    Ok(Box::new(open_session(cfg, (Command::Mux, None), dns).await?))
+}
+
+async fn open_session(
+    cfg: &ProxyConfig,
+    (command, target): (Command, Option<&Target>),
+    dns: &DnsResolver,
+) -> io::Result<VmessStream> {
+    let uuid = cfg.uuid.as_deref().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, "VMess proxy missing `uuid`")
+    })?;
+    let uuid = Uuid::parse_str(uuid.trim())
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, format!("invalid VMess UUID: {err}")))?;
+    let security = VmessSecurity::parse(cfg.cipher.as_deref());
+    let transport = Transport::from_proxy(cfg)?;
+    let effective_alpn = transport.alpn(&cfg.alpn)?;
+    let server_name = cfg.sni.as_deref().unwrap_or(&cfg.server);
+    let mut stream: BoxStream = Box::new(connect_tcp(&cfg.server, cfg.port, dns).await?);
+    if cfg.tls.unwrap_or(false) {
+        stream = wrap_tls(stream, server_name, cfg.skip_cert_verify, &effective_alpn).await?;
+    }
+    let mut stream = transport.wrap(stream, server_name).await?;
     // Build VMess AEAD request header
     let ckey = cmd_key(&uuid);
     let mut body_iv = [0u8; 16];
@@ -510,24 +582,9 @@ pub(super) async fn connect_vmess(
     header.push(0x01); // Opt: Standard format data stream
     header.push(security.code()); // P=0, Sec=security
     header.push(0x00); // Reserved
-    header.push(0x01); // Command = TCP
-    header.extend_from_slice(&target.port().to_be_bytes());
-    match target.ip() {
-        Some(IpAddr::V4(v4)) => {
-            header.push(0x01);
-            header.extend_from_slice(&v4.octets());
-        }
-        Some(IpAddr::V6(v6)) => {
-            header.push(0x03);
-            header.extend_from_slice(&v6.octets());
-        }
-        None => {
-            let domain_str = target.host_str();
-            let d = domain_str.as_bytes();
-            header.push(0x02);
-            header.push(d.len() as u8);
-            header.extend_from_slice(d);
-        }
+    header.push(command as u8);
+    if let Some(target) = target {
+        encode_destination(&mut header, target)?;
     }
     let checksum = fnv1a_32(&header);
     header.extend_from_slice(&checksum.to_be_bytes());
@@ -564,7 +621,7 @@ pub(super) async fn connect_vmess(
     resp_key.copy_from_slice(&resp_key_full[..16]);
     resp_iv.copy_from_slice(&resp_iv_full[..16]);
 
-    Ok(Box::new(VmessStream {
+    Ok(VmessStream {
         inner: stream,
         security,
         req_cipher: BodyCipher::new(security, &body_key),
@@ -581,7 +638,7 @@ pub(super) async fn connect_vmess(
         },
         write_buf: Vec::new(),
         write_pos: 0,
-    }))
+    })
 }
 
 #[cfg(test)]

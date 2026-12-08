@@ -2,6 +2,7 @@ mod anytls;
 pub mod direct;
 pub mod grpc;
 pub mod http;
+mod mux;
 pub mod hysteria2;
 pub mod reality;
 pub mod shadowsocks;
@@ -15,6 +16,7 @@ mod vision;
 pub mod vless;
 pub mod vmess;
 pub mod wireguard;
+mod xhttp;
 
 use std::collections::{HashMap, HashSet};
 use std::io;
@@ -85,6 +87,7 @@ struct ProxyGroupState {
 pub struct OutboundManager {
     entries: HashMap<String, OutboundEntry>,
     group_order: Vec<String>,
+    vmess_mux: HashMap<String, mux::Client>,
     anytls_clients: HashMap<String, Arc<anytls::Client>>,
     delays: RwLock<HashMap<String, u16>>,
     dns: Arc<DnsResolver>,
@@ -128,6 +131,16 @@ impl OutboundManager {
                     | "wg"
             );
             if supported {
+                if proxy.mux && ptype != "vmess" {
+                    warnings.push(format!("proxy `{}` uses mux, which is only supported by VMess", proxy.name));
+                }
+                if proxy.client_fingerprint.as_deref().is_some_and(|value| {
+                    !matches!(value.trim(), "" | "auto" | "native")
+                }) && !(matches!(ptype.as_str(), "vless" | "anytls")
+                    && proxy.reality_opts.as_ref().and_then(|options| options.public_key.as_ref()).is_some())
+                {
+                    warnings.push(format!("proxy `{}` uses client-fingerprint, which currently requires REALITY", proxy.name));
+                }
                 entries.insert(proxy.name.clone(), OutboundEntry::Proxy(proxy));
             } else {
                 warnings.push(format!(
@@ -202,7 +215,20 @@ impl OutboundManager {
             })
             .collect();
 
+        let vmess_mux = entries
+            .iter()
+            .filter_map(|(name, entry)| match entry {
+                OutboundEntry::Proxy(cfg)
+                    if cfg.mux && cfg.proxy_type.trim().eq_ignore_ascii_case("vmess") =>
+                {
+                    Some((name.clone(), mux::Client::default()))
+                }
+                _ => None,
+            })
+            .collect();
+
         Self {
+            vmess_mux,
             entries,
             group_order,
             anytls_clients,
@@ -401,7 +427,7 @@ impl OutboundManager {
                 let key = opts.public_key.as_deref().ok_or_else(|| {
                     io::Error::new(io::ErrorKind::InvalidInput, "AnyTLS REALITY requires a public key")
                 })?;
-                reality::connect_reality(base, sni, key, opts.short_id.as_deref(), &cfg.alpn).await
+                reality::connect_reality(base, sni, key, opts.short_id.as_deref(), &cfg.alpn, cfg.client_fingerprint.as_deref()).await
             } else {
                 tls::wrap_tls(base, sni, cfg.skip_cert_verify, &cfg.alpn).await
             }
@@ -518,29 +544,15 @@ impl OutboundManager {
                     transport,
                     cfg.reality_opts.as_ref(),
                     vision,
+                    cfg.client_fingerprint.as_deref(),
                     target,
                 )
                 .await
             }
-            "vmess" => {
-                let uuid = cfg.uuid.as_deref().ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidInput, "VMess proxy missing `uuid`")
-                })?;
-                vmess::connect_vmess(
-                    &cfg.server,
-                    cfg.port,
-                    uuid,
-                    cfg.cipher.as_deref(),
-                    cfg.tls.unwrap_or(false),
-                    cfg.sni.as_deref(),
-                    cfg.skip_cert_verify,
-                    &cfg.alpn,
-                    Transport::from_proxy(cfg)?,
-                    target,
-                    &self.dns,
-                )
-                .await
-            }
+            "vmess" => match self.vmess_mux.get(&cfg.name) {
+                Some(client) => client.connect(cfg, target, &self.dns).await,
+                None => vmess::connect_vmess(cfg, target, &self.dns).await,
+            },
             "hysteria2" | "hy2" => {
                 let password = cfg.password.as_deref().ok_or_else(|| {
                     io::Error::new(

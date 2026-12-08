@@ -135,6 +135,7 @@ pub(super) async fn connect_vless_over(
     transport: Transport<'_>,
     reality_opts: Option<&RealityOpts>,
     vision: bool,
+    fingerprint: Option<&str>,
     target: &Target,
 ) -> io::Result<BoxStream> {
     let uuid = Uuid::parse_str(uuid_str.trim()).map_err(|e| {
@@ -160,6 +161,7 @@ pub(super) async fn connect_vless_over(
             pubkey,
             ropts.short_id.as_deref(),
             &effective_alpn,
+            fingerprint,
         )
         .await?;
         return Ok(Box::new(VisionStream::new(
@@ -177,6 +179,7 @@ pub(super) async fn connect_vless_over(
             pubkey,
             ropts.short_id.as_deref(),
             &effective_alpn,
+            fingerprint,
         )
         .await?;
     } else if use_tls {

@@ -126,7 +126,14 @@ async fn main() -> Result<(), Box<dyn Error>> {
         eprintln!("[warn] {warning}");
     }
 
-    let dns = Arc::new(DnsResolver::new(&cfg.dns));
+    let dns = Arc::new(DnsResolver::with_domain_sets(
+        &cfg.dns,
+        &providers.rule_sets,
+        base_dir.as_deref(),
+    ));
+    for warning in &dns.warnings {
+        eprintln!("[warn] {warning}");
+    }
     let geoip = Arc::new(GeoIpDb::load(cfg.mmdb_path.as_deref(), base_dir.as_deref()));
     if let Some(mmdb) = geoip.loaded_path() {
         eprintln!("[info] loaded GeoIP database: {}", mmdb.display());
@@ -169,6 +176,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     }
 
     let mut all_warnings = cfg.warnings;
+    all_warnings.extend(dns.warnings.clone());
     all_warnings.extend(providers.warnings);
     all_warnings.extend(outbounds.warnings.clone());
     all_warnings.extend(router.warnings.clone());

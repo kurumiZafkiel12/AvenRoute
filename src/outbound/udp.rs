@@ -25,7 +25,7 @@ use crate::outbound::tls::{BoxStream, connect_tcp, wrap_tls};
 use crate::outbound::tuic::encode_tuic_addr;
 use crate::route::Target;
 
-use super::transport::Transport;
+use super::{transport::Transport, vmess};
 
 const UDP_PROXY_TIMEOUT: Duration = Duration::from_secs(6);
 
@@ -83,6 +83,9 @@ pub async fn exchange_udp_via_proxy(
                 io::Error::new(io::ErrorKind::InvalidInput, "VLESS UDP missing uuid")
             })?;
             exchange_vless_udp(cfg, uuid, target, payload, dns).await
+        }
+        "vmess" => {
+            timeout(UDP_PROXY_TIMEOUT, vmess::exchange_udp(cfg, target, payload, dns)).await?
         }
         "hysteria2" | "hy2" => {
             let password = cfg.password.as_deref().unwrap_or_default();
@@ -483,7 +486,7 @@ async fn exchange_vless_udp(
     if let Some(ropts) = &cfg.reality_opts
         && let Some(pbk) = ropts.public_key.as_deref()
     {
-        stream = connect_reality(stream, sni, pbk, ropts.short_id.as_deref(), &alpn).await?;
+        stream = connect_reality(stream, sni, pbk, ropts.short_id.as_deref(), &alpn, cfg.client_fingerprint.as_deref()).await?;
     } else if cfg.tls.unwrap_or(false) {
         stream = wrap_tls(stream, sni, cfg.skip_cert_verify, &alpn).await?;
     }
