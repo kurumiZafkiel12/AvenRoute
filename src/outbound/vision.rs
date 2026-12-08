@@ -206,7 +206,11 @@ impl AsyncRead for VisionStream {
                     "incomplete Vision response",
                 )));
             }
-            let step = this.decoder.read(buf.filled(), out.initialize_unfilled())?;
+            // The decoder cannot produce more bytes than it consumes in this call.
+            let capacity = buf.filled().len().min(out.remaining());
+            let step = this
+                .decoder
+                .read(buf.filled(), out.initialize_unfilled_to(capacity))?;
             out.advance(step.produced);
             if let Some(cmd) = step.transition {
                 this.read_framed = false;
