@@ -8,8 +8,9 @@ use uuid::Uuid;
 
 use crate::config::{GrpcOpts, RealityOpts, WsOpts};
 use crate::outbound::grpc::wrap_grpc;
-use crate::outbound::reality::connect_reality;
+use crate::outbound::reality::{connect_reality, connect_reality_stream};
 use crate::outbound::tls::{BoxStream, wrap_tls, wrap_ws};
+use crate::outbound::vision::{FLOW, VisionStream};
 use crate::route::Target;
 
 enum VlessReadState {
@@ -18,13 +19,13 @@ enum VlessReadState {
     Streaming,
 }
 
-struct VlessStream {
-    inner: BoxStream,
+pub(super) struct VlessStream<S> {
+    pub(super) inner: S,
     read_state: VlessReadState,
 }
 
-impl VlessStream {
-    fn new(inner: BoxStream) -> Self {
+impl<S> VlessStream<S> {
+    fn new(inner: S) -> Self {
         Self {
             inner,
             read_state: VlessReadState::Header {
@@ -35,7 +36,7 @@ impl VlessStream {
     }
 }
 
-impl AsyncRead for VlessStream {
+impl<S: AsyncRead + Unpin> AsyncRead for VlessStream<S> {
     fn poll_read(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -104,7 +105,7 @@ impl AsyncRead for VlessStream {
     }
 }
 
-impl AsyncWrite for VlessStream {
+impl<S: AsyncWrite + Unpin> AsyncWrite for VlessStream<S> {
     fn poll_write(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -134,10 +135,15 @@ pub async fn connect_vless_over(
     ws_opts: Option<&WsOpts>,
     grpc_opts: Option<&GrpcOpts>,
     reality_opts: Option<&RealityOpts>,
+    vision: bool,
     target: &Target,
 ) -> io::Result<BoxStream> {
-    let uuid = Uuid::parse_str(uuid_str.trim())
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("invalid VLESS UUID: {e}")))?;
+    let uuid = Uuid::parse_str(uuid_str.trim()).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid VLESS UUID: {e}"),
+        )
+    })?;
 
     let server_name = sni.unwrap_or(server);
     let is_grpc = network.is_some_and(|n| n.eq_ignore_ascii_case("grpc"));
@@ -147,6 +153,27 @@ pub async fn connect_vless_over(
         alpn.to_vec()
     };
 
+    let req = encode_request(uuid, target, vision)?;
+    if vision {
+        let ropts = reality_opts.ok_or_else(|| io::Error::other("Vision requires REALITY"))?;
+        let pubkey = ropts
+            .public_key
+            .as_deref()
+            .ok_or_else(|| io::Error::other("Vision requires a REALITY public key"))?;
+        let reality = connect_reality_stream(
+            stream,
+            server_name,
+            pubkey,
+            ropts.short_id.as_deref(),
+            &effective_alpn,
+        )
+        .await?;
+        return Ok(Box::new(VisionStream::new(
+            VlessStream::new(reality),
+            *uuid.as_bytes(),
+            req,
+        )));
+    }
     if let Some(ropts) = reality_opts
         && let Some(pubkey) = ropts.public_key.as_deref()
     {
@@ -179,10 +206,21 @@ pub async fn connect_vless_over(
         stream = wrap_grpc(stream, server_name, svc).await?;
     }
 
+    stream.write_all(&req).await?;
+    stream.flush().await?;
+    Ok(Box::new(VlessStream::new(stream)))
+}
+
+fn encode_request(uuid: Uuid, target: &Target, vision: bool) -> io::Result<Vec<u8>> {
     let mut req = Vec::with_capacity(64);
     req.push(0x00); // Version 0
     req.extend_from_slice(uuid.as_bytes());
-    req.push(0x00); // Addons length = 0
+    if vision {
+        req.extend_from_slice(&[(FLOW.len() + 2) as u8, 0x0a, FLOW.len() as u8]);
+        req.extend_from_slice(FLOW.as_bytes());
+    } else {
+        req.push(0x00);
+    }
     req.push(0x01); // Command = TCP
     req.extend_from_slice(&target.port().to_be_bytes());
     match target.ip() {
@@ -209,8 +247,5 @@ pub async fn connect_vless_over(
         }
     }
 
-    stream.write_all(&req).await?;
-    stream.flush().await?;
-
-    Ok(Box::new(VlessStream::new(stream)))
+    Ok(req)
 }

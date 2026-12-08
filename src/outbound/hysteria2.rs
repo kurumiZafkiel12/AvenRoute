@@ -121,12 +121,16 @@ pub async fn dial_quic(
 ) -> io::Result<(Endpoint, quinn::Connection)> {
     let addrs = dns.resolve(server, port).await?;
     let remote = *addrs.first().ok_or_else(|| {
-        io::Error::new(io::ErrorKind::NotFound, "no resolved address for QUIC server")
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            "no resolved address for QUIC server",
+        )
     })?;
 
     let tls_cfg = build_rustls_client_config(skip_cert_verify, alpn);
-    let quic_crypto = QuicClientConfig::try_from(tls_cfg)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("QUIC TLS config: {e}")))?;
+    let quic_crypto = QuicClientConfig::try_from(tls_cfg).map_err(|e| {
+        io::Error::new(io::ErrorKind::InvalidInput, format!("QUIC TLS config: {e}"))
+    })?;
     let client_cfg = ClientConfig::new(Arc::new(quic_crypto));
 
     let bind_addr = if remote.is_ipv4() {
@@ -140,9 +144,19 @@ pub async fn dial_quic(
     let server_name = sni.unwrap_or(server);
     let conn = endpoint
         .connect(remote, server_name)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("QUIC connect error: {e}")))?
+        .map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("QUIC connect error: {e}"),
+            )
+        })?
         .await
-        .map_err(|e| io::Error::new(io::ErrorKind::ConnectionRefused, format!("QUIC handshake failed: {e}")))?;
+        .map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::ConnectionRefused,
+                format!("QUIC handshake failed: {e}"),
+            )
+        })?;
 
     Ok((endpoint, conn))
 }
@@ -222,34 +236,23 @@ pub async fn connect_hysteria2(
 
         // 1. Open HTTP/3 control stream (type 0x00) + empty SETTINGS frame (0x04, 0x00)
         // MUST stay open for the entire connection lifetime (RFC 9114 Section 6.2.1)
-        let mut ctrl_send = conn
-            .open_uni()
-            .await
-            .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("Hysteria2 ctrl stream: {e}")))?;
+        let mut ctrl_send = conn.open_uni().await.map_err(|e| {
+            io::Error::new(io::ErrorKind::Other, format!("Hysteria2 ctrl stream: {e}"))
+        })?;
         ctrl_send.write_all(&[0x00, 0x04, 0x00]).await?;
 
         // 2. Send Hysteria2 HTTP/3 POST /auth request with QPACK literal headers
-        let (mut auth_send, mut auth_recv) = conn
-            .open_bi()
-            .await
-            .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("Hysteria2 auth stream: {e}")))?;
+        let (mut auth_send, mut auth_recv) = conn.open_bi().await.map_err(|e| {
+            io::Error::new(io::ErrorKind::Other, format!("Hysteria2 auth stream: {e}"))
+        })?;
 
         let headers_frame = build_h3_auth_frame(password);
         auth_send.write_all(&headers_frame).await?;
-        auth_send
-            .finish()
-            .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("Hysteria2 auth finish: {e}")))?;
+        auth_send.finish().map_err(|e| {
+            io::Error::new(io::ErrorKind::Other, format!("Hysteria2 auth finish: {e}"))
+        })?;
 
-        let resp_bytes = auth_recv
-            .read_to_end(4096)
-            .await
-            .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("Hysteria2 auth read: {e}")))?;
-        if !is_hysteria2_auth_ok(&resp_bytes) {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "Hysteria2 authentication rejected (expected HTTP/3 status 233)",
-            ));
-        }
+        read_auth_status(&mut auth_recv).await?;
 
         let entry = Arc::new(PooledHy2 {
             conn,
@@ -318,17 +321,61 @@ pub async fn connect_hysteria2(
     }))
 }
 
-/// Check if an HTTP/3 HEADERS response indicates Hysteria2 status 233 (plain ASCII or HPACK/QPACK Huffman).
-/// In RFC 7541 Huffman table: '2' = 00010 (5 bits), '3' = 00011 (5 bits), '3' = 00011 (5 bits), pad 1 -> 0x10 0xc7.
-fn is_hysteria2_auth_ok(resp: &[u8]) -> bool {
-    if resp.len() < 4 || resp[0] != 0x01 {
-        return false;
+async fn read_auth_status(reader: &mut (impl AsyncRead + Unpin)) -> io::Result<()> {
+    const MAX_RESPONSE: u64 = 4096;
+    let mut reader = reader.take(MAX_RESPONSE);
+    loop {
+        let kind = read_quic_varint(&mut reader).await?;
+        let len = read_quic_varint(&mut reader).await?;
+        if len > reader.limit() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Hysteria2 authentication headers exceed size limit",
+            ));
+        }
+        let mut payload = vec![0; len as usize];
+        reader.read_exact(&mut payload).await?;
+        if kind == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "HTTP/3 DATA before authentication headers",
+            ));
+        }
+        if kind != 1 {
+            continue;
+        }
+        let headers = qpack::decode_stateless(&mut payload.as_slice(), 8192).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid Hysteria2 authentication headers",
+            )
+        })?;
+        let mut statuses = headers
+            .fields
+            .iter()
+            .filter(|h| h.name.as_ref() == b":status");
+        let status = statuses
+            .next()
+            .map(|h| h.value.as_ref())
+            .unwrap_or_default();
+        if statuses.next().is_some() || status.len() != 3 || !status.iter().all(u8::is_ascii_digit)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid Hysteria2 authentication status",
+            ));
+        }
+        match status[0] {
+            b'1' => continue,
+            _ if status == b"233" => return Ok(()),
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "Hysteria2 authentication rejected (expected HTTP/3 status 233)",
+                ));
+            }
+        }
     }
-    // Plain ASCII "233" or RFC 7541 Huffman("233") = [0x10, 0xc7] or hysteria-udp header present
-    resp.windows(3).any(|w| w == b"233")
-        || resp.windows(2).any(|w| w == [0x10, 0xc7])
-        || resp.windows(12).any(|w| w == b"hysteria-udp")
-        || resp.windows(14).any(|w| w == b"hysteria-cc-rx")
 }
 
 fn build_h3_auth_frame(password: &str) -> Vec<u8> {
@@ -404,7 +451,7 @@ pub fn encode_quic_varint(val: u64, out: &mut Vec<u8>) {
     }
 }
 
-async fn read_quic_varint(recv: &mut RecvStream) -> io::Result<u64> {
+async fn read_quic_varint(recv: &mut (impl AsyncRead + Unpin)) -> io::Result<u64> {
     let first = recv.read_u8().await?;
     let tag = first >> 6;
     let mut val = u64::from(first & 0x3F);
@@ -423,6 +470,44 @@ async fn read_quic_varint(recv: &mut RecvStream) -> io::Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn auth_completes_when_final_headers_arrive_without_fin() {
+        use tokio::io::AsyncWriteExt;
+        let (mut sender, mut receiver) = tokio::io::duplex(128);
+        sender
+            .write_all(&[1, 8, 0, 0, 0x5f, 9, 3, b'2', b'3', b'3'])
+            .await
+            .unwrap();
+        let result = tokio::time::timeout(
+            std::time::Duration::from_millis(150),
+            read_auth_status(&mut receiver),
+        )
+        .await;
+        assert!(
+            matches!(result, Ok(Ok(()))),
+            "authentication waited for stream closure: {result:?}"
+        );
+        drop(sender);
+    }
+
+    #[tokio::test]
+    async fn h3_auth_accepts_huffman_encoded_status_233() {
+        // QPACK literal value with static name reference 24 (:status).
+        let bits = u32::from_str_radix("000100110010110011111111", 2).unwrap();
+        let status = bits.to_be_bytes();
+        let response = [1, 8, 0, 0, 0x5f, 9, 0x83, status[1], status[2], status[3]];
+        assert!(read_auth_status(&mut response.as_slice()).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn auth_rejects_non_233_final_status() {
+        let response = [1, 8, 0, 0, 0x5f, 9, 3, b'4', b'0', b'3'];
+        let err = read_auth_status(&mut response.as_slice())
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+    }
 
     #[test]
     fn quic_varint_and_h3_auth_frame() {

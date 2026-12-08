@@ -462,7 +462,11 @@ async fn connect_ss2022_over(
     // Variable header: ATYP + ADDR + PORT + padding_len(u16 BE) + padding
     let mut var_hdr = Vec::with_capacity(64);
     encode_socks_addr(&mut var_hdr, target)?;
-    var_hdr.extend_from_slice(&0u16.to_be_bytes()); // 0 padding bytes
+    // SIP022 requires nonempty padding when this header contains no payload.
+    let mut padding = [0; 16];
+    rand::thread_rng().fill_bytes(&mut padding);
+    var_hdr.extend_from_slice(&(padding.len() as u16).to_be_bytes());
+    var_hdr.extend_from_slice(&padding);
 
     // Fixed header (11 bytes): type(0=client) + timestamp(u64 BE) + var_hdr_len(u16 BE)
     let ts = SystemTime::now()
@@ -752,6 +756,32 @@ pub async fn connect_shadowsocks(
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, duplex};
+
+    #[tokio::test]
+    async fn ss2022_request_with_no_initial_payload_has_padding() {
+        let (client, mut server) = duplex(4096);
+        let cipher = SsCipher::Blake3Aes128Gcm;
+        let psk = [42; 16];
+        let target = Target::new("127.0.0.1", 8080).unwrap();
+        let _stream = connect_ss2022_over(Box::new(client), cipher, &STANDARD.encode(psk), &target)
+            .await
+            .unwrap();
+        let mut salt = [0; 16];
+        server.read_exact(&mut salt).await.unwrap();
+        let key = AeadKey::new(cipher, &derive_ss2022_subkey(&psk, &salt, 16));
+        let mut nonce = [0; 12];
+        let mut fixed = vec![0; 11 + TAG_LEN];
+        server.read_exact(&mut fixed).await.unwrap();
+        key.decrypt_in_place(&nonce, &mut fixed).unwrap();
+        increment_nonce(&mut nonce);
+        let len = u16::from_be_bytes([fixed[9], fixed[10]]) as usize;
+        let mut variable = vec![0; len + TAG_LEN];
+        server.read_exact(&mut variable).await.unwrap();
+        key.decrypt_in_place(&nonce, &mut variable).unwrap();
+        let padding = u16::from_be_bytes([variable[7], variable[8]]) as usize;
+        assert!(padding > 0, "SIP022 forbids an empty request with zero padding");
+        assert_eq!(variable.len(), 9 + padding);
+    }
 
     #[tokio::test]
     async fn shadowsocks_aead_roundtrip() {

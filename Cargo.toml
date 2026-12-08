@@ -1,8 +1,12 @@
 [package]
 name = "avenroute"
-version = "0.1.1"
+version = "0.1.2-rc.1"
 edition = "2024"
 description = "A pure-Rust proxy core with Mihomo YAML import, multi-protocol outbounds, routing, DNS, and Clash API"
+
+[[bin]]
+name = "AvenRoute"
+path = "src/main.rs"
 
 [dependencies]
 aes = "0.8"
@@ -17,12 +21,15 @@ futures-util = "0.3"
 h2 = "0.4"
 hkdf = "0.12"
 hmac = "0.12"
+ring = "0.17"
+x509-parser = "0.18"
 http = "1"
 httparse = "1"
 ipnet = { version = "2", features = ["serde"] }
 maxminddb = "0.24"
 md-5 = "0.10"
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+qpack = { version = "0.1.0", default-features = false }
 rand = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }

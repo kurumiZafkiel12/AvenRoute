@@ -9,6 +9,7 @@ pub mod tls;
 pub mod trojan;
 pub mod tuic;
 pub mod udp;
+mod vision;
 pub mod vless;
 pub mod vmess;
 pub mod wireguard;
@@ -386,7 +387,10 @@ impl OutboundManager {
             }
             "trojan" => {
                 let password = cfg.password.as_deref().ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidInput, "Trojan proxy missing `password`")
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "Trojan proxy missing `password`",
+                    )
                 })?;
                 let base = self.dial_transport(cfg, depth).await?;
                 trojan::connect_trojan_over(
@@ -404,6 +408,30 @@ impl OutboundManager {
                 .await
             }
             "vless" => {
+                let mut vision = false;
+                if let Some(flow) = cfg
+                    .flow
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|flow| !flow.is_empty())
+                {
+                    vision = flow == vision::FLOW
+                        && cfg
+                            .network
+                            .as_deref()
+                            .is_none_or(|n| n.eq_ignore_ascii_case("tcp"))
+                        && cfg
+                            .reality_opts
+                            .as_ref()
+                            .and_then(|r| r.public_key.as_deref())
+                            .is_some();
+                    if !vision {
+                        return Err(io::Error::new(
+                            io::ErrorKind::Unsupported,
+                            format!("unsupported VLESS flow `{flow}` for this transport"),
+                        ));
+                    }
+                }
                 let uuid = cfg.uuid.as_deref().ok_or_else(|| {
                     io::Error::new(io::ErrorKind::InvalidInput, "VLESS proxy missing `uuid`")
                 })?;
@@ -420,6 +448,7 @@ impl OutboundManager {
                     cfg.ws_opts.as_ref(),
                     cfg.grpc_opts.as_ref(),
                     cfg.reality_opts.as_ref(),
+                    vision,
                     target,
                 )
                 .await
@@ -536,12 +565,7 @@ impl OutboundManager {
         Ok(())
     }
 
-    pub async fn test_delay(
-        &self,
-        name: &str,
-        url: &str,
-        timeout_ms: u64,
-    ) -> io::Result<u16> {
+    pub async fn test_delay(&self, name: &str, url: &str, timeout_ms: u64) -> io::Result<u16> {
         let (use_tls, host, port, path) = parse_http_url(url)?;
         let target = Target::new(&host, port)?;
         let deadline = Duration::from_millis(timeout_ms.clamp(200, 15_000));
@@ -559,20 +583,34 @@ impl OutboundManager {
                 format!("{host}:{port}")
             };
             let req = format!(
-                "HEAD {path} HTTP/1.1\r\nHost: {host_header}\r\nUser-Agent: AvenRoute/0.1.1\r\nConnection: close\r\n\r\n"
+                "HEAD {path} HTTP/1.1\r\nHost: {host_header}\r\nUser-Agent: AvenRoute/{}\r\nConnection: close\r\n\r\n",
+                env!("CARGO_PKG_VERSION")
             );
             stream.write_all(req.as_bytes()).await?;
             stream.flush().await?;
 
             let mut buf = [0u8; 256];
-            let n = stream.read(&mut buf).await?;
-            if n == 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "empty response from probe target",
-                ));
+            let mut used = 0;
+            loop {
+                if used == buf.len() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "probe status line too long",
+                    ));
+                }
+                let n = stream.read(&mut buf[used..]).await?;
+                if n == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "incomplete probe status line",
+                    ));
+                }
+                used += n;
+                if let Some(end) = buf[..used].windows(2).position(|bytes| bytes == b"\r\n") {
+                    validate_http_probe_status(&buf[..end])?;
+                    break;
+                }
             }
-            validate_http_probe_status(&buf[..n])?;
             Ok(())
         };
 
@@ -677,11 +715,7 @@ impl OutboundManager {
                     "history": delay_history,
                 }),
                 OutboundEntry::Group(state) => {
-                    let now = state
-                        .selected
-                        .read()
-                        .map(|s| s.clone())
-                        .unwrap_or_default();
+                    let now = state.selected.read().map(|s| s.clone()).unwrap_or_default();
                     json!({
                         "name": name,
                         "type": state.kind.clash_type(),
@@ -766,6 +800,65 @@ fn parse_http_url(url: &str) -> io::Result<(bool, String, u16, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn vless_does_not_silently_drop_configured_flow() {
+        let config = crate::config::load_config(
+            Some(std::path::Path::new("test.yaml")),
+            r#"
+proxies:
+  - name: vision
+    type: vless
+    server: 127.0.0.1
+    port: 9
+    uuid: 00000000-0000-4000-8000-000000000001
+    flow: xtls-rprx-vision
+"#,
+        )
+        .unwrap();
+        let manager = OutboundManager::new(
+            config.proxies,
+            &HashMap::new(),
+            vec![],
+            Arc::new(DnsResolver::new(&crate::config::DnsConfig::default())),
+            vec![],
+        );
+        let target = Target::new("example.invalid", 443).unwrap();
+        let err = manager.connect("vision", &target).await.err().unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+        assert!(err.to_string().contains("xtls-rprx-vision"));
+    }
+
+    #[tokio::test]
+    async fn delay_probe_waits_for_a_complete_http_status_line() {
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0; 512];
+            assert!(stream.read(&mut request).await.unwrap() > 0);
+            stream.write_all(b"HTTP/1.1 2").await.unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let _ = stream.write_all(b"04 No Content\r\n\r\n").await;
+        });
+        let manager = OutboundManager::new(
+            vec![],
+            &HashMap::new(),
+            vec![],
+            Arc::new(DnsResolver::new(&crate::config::DnsConfig::default())),
+            vec![],
+        );
+        let result = manager
+            .test_delay("DIRECT", &format!("http://{addr}/"), 1500)
+            .await;
+        server.await.unwrap();
+        assert!(
+            result.is_ok(),
+            "valid split status line rejected: {result:?}"
+        );
+    }
 
     #[test]
     fn probe_status_rejects_503_and_non_http() {

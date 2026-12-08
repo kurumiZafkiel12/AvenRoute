@@ -13,7 +13,7 @@ cargo run -- -f avenroute.example.yaml
 Or with the release binary:
 
 ```powershell
-.\avenroute.exe -f .\config.yaml
+.\AvenRoute.exe -f .\config.yaml
 curl.exe --proxy socks5h://127.0.0.1:7890 https://example.com/
 curl.exe --proxy http://127.0.0.1:7890 https://example.com/
 ```
@@ -68,5 +68,5 @@ With no arguments, AvenRoute starts with the built-in example TOML configuration
 ```powershell
 cargo test
 cargo build --release
-python tests/smoke.py target/release/avenroute.exe
+python tests/smoke.py target/release/AvenRoute.exe
 ```
