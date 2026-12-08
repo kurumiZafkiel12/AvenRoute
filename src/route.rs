@@ -4,6 +4,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, RwLock};
 
 use ipnet::IpNet;
+use regex::{Regex, RegexBuilder};
 use serde_json::{Value, json};
 
 use crate::config::{RawRule, RouteMode};
@@ -173,6 +174,7 @@ enum RuleStage {
     DomainExact(HashMap<String, String>),
     DomainSuffix(SuffixTrie),
     DomainKeyword { keyword: String, target: String },
+    DomainRegex { pattern: Regex, target: String },
     IpCidr { net: IpNet, target: String, no_resolve: bool },
     GeoIp { country: String, target: String, no_resolve: bool },
     DstPort { port: u16, target: String },
@@ -315,6 +317,11 @@ impl Router {
                         return (t.clone(), effective_target, cached_ips);
                     }
                 }
+                RuleStage::DomainRegex { pattern, target: t } => {
+                    if host.is_some_and(|name| pattern.is_match(name)) {
+                        return (t.clone(), effective_target, cached_ips);
+                    }
+                }
                 RuleStage::DstPort {
                     port: rule_port,
                     target: t,
@@ -426,7 +433,17 @@ fn compile_raw_rule(
                 return;
             }
             let kind = parts[0].to_ascii_uppercase();
-            if kind == "MATCH" || kind == "FINAL" {
+            if kind == "DOMAIN-REGEX" {
+                let Some((_, rest)) = line.split_once(',') else {
+                    warnings.push("ignored malformed DOMAIN-REGEX rule".to_owned());
+                    return;
+                };
+                let Some((pattern, target)) = rest.rsplit_once(',') else {
+                    warnings.push("ignored malformed DOMAIN-REGEX rule".to_owned());
+                    return;
+                };
+                (kind, pattern.trim().to_owned(), override_target.unwrap_or(target.trim()).to_owned(), false)
+            } else if kind == "MATCH" || kind == "FINAL" {
                 let target = parts
                     .get(1)
                     .copied()
@@ -523,6 +540,23 @@ fn compile_raw_rule(
                 });
             }
         }
+        "DOMAIN-REGEX" => {
+            if value.is_empty() || value.len() > 4096 || target.is_empty() {
+                warnings.push("ignored empty or oversized DOMAIN-REGEX rule".to_owned());
+                return;
+            }
+            match RegexBuilder::new(&value).size_limit(1024 * 1024).build() {
+                Ok(pattern) => {
+                    summaries.push(RuleSummary {
+                        rule_type: "DomainRegex".to_owned(),
+                        payload: value,
+                        proxy: target.clone(),
+                    });
+                    stages.push(RuleStage::DomainRegex { pattern, target });
+                }
+                Err(_) => warnings.push(format!("invalid DOMAIN-REGEX pattern `{value}`")),
+            }
+        }
         "IP-CIDR" | "IP-CIDR6" => match value.trim().parse::<IpNet>() {
             Ok(net) => {
                 summaries.push(RuleSummary {
@@ -599,6 +633,9 @@ mod tests {
             RawRule::Mihomo("IP-CIDR,192.168.0.0/16,DIRECT,no-resolve".to_owned()),
             RawRule::Mihomo("DOMAIN-SUFFIX,google.com,Proxy".to_owned()),
             RawRule::Mihomo("DOMAIN-KEYWORD,openai,Proxy".to_owned()),
+            RawRule::Mihomo("DOMAIN,abc.example.com,Exact".to_owned()),
+            RawRule::Mihomo(r"DOMAIN-REGEX,^[a-z]{2,4}\.example\.com$,Regex".to_owned()),
+            RawRule::Mihomo("DOMAIN-REGEX,[,Invalid".to_owned()),
             RawRule::Mihomo("DST-PORT,8443,REJECT".to_owned()),
             RawRule::Mihomo("MATCH,DIRECT".to_owned()),
         ];
@@ -627,6 +664,12 @@ mod tests {
             .await;
         assert_eq!(out3, "REJECT");
 
+        let (out, _, resolved) = router.decide(&Target::new("ZZ.Example.COM.", 8443).unwrap()).await;
+        assert_eq!(out, "Regex");
+        assert!(resolved.is_none());
+        let (out, _, _) = router.decide(&Target::new("abc.example.com", 8443).unwrap()).await;
+        assert_eq!(out, "Exact");
+        assert!(router.warnings.iter().any(|warning| warning.contains("invalid DOMAIN-REGEX")));
         let (out4, _, _) = router
             .decide(&Target::new("192.168.1.5", 80).unwrap())
             .await;

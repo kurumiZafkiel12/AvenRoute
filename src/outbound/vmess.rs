@@ -16,11 +16,11 @@ use sha2::Sha256;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use uuid::Uuid;
 
-use crate::config::{GrpcOpts, WsOpts};
 use crate::dns::DnsResolver;
-use crate::outbound::grpc::wrap_grpc;
-use crate::outbound::tls::{BoxStream, connect_tcp, wrap_tls, wrap_ws};
+use crate::outbound::tls::{BoxStream, connect_tcp, wrap_tls};
 use crate::route::Target;
+
+use super::transport::Transport;
 
 const VMESS_MAGIC: &[u8] = b"c48619fe-8f02-49e0-b9e9-edf763e17e21";
 const KDF_SALT_CONST: &[u8] = b"VMess AEAD KDF";
@@ -451,7 +451,7 @@ impl AsyncWrite for VmessStream {
     }
 }
 
-pub async fn connect_vmess(
+pub(super) async fn connect_vmess(
     server: &str,
     port: u16,
     uuid_str: &str,
@@ -460,9 +460,7 @@ pub async fn connect_vmess(
     sni: Option<&str>,
     skip_cert_verify: bool,
     alpn: &[String],
-    network: Option<&str>,
-    ws_opts: Option<&WsOpts>,
-    grpc_opts: Option<&GrpcOpts>,
+    transport: Transport<'_>,
     target: &Target,
     dns: &DnsResolver,
 ) -> io::Result<BoxStream> {
@@ -474,34 +472,13 @@ pub async fn connect_vmess(
     let mut stream: BoxStream = Box::new(tcp);
 
     let server_name = sni.unwrap_or(server);
-    let is_grpc = network.is_some_and(|n| n.eq_ignore_ascii_case("grpc"));
-    let effective_alpn: Vec<String> = if alpn.is_empty() && is_grpc {
-        vec!["h2".to_owned()]
-    } else {
-        alpn.to_vec()
-    };
+    let effective_alpn = transport.alpn(alpn)?;
 
     if use_tls {
         stream = wrap_tls(stream, server_name, skip_cert_verify, &effective_alpn).await?;
     }
 
-    if network.is_some_and(|n| n.eq_ignore_ascii_case("ws")) {
-        let path = ws_opts.and_then(|o| o.path.as_deref()).unwrap_or("/");
-        let empty = std::collections::HashMap::new();
-        let headers = ws_opts.map(|o| &o.headers).unwrap_or(&empty);
-        let ws_host = headers
-            .get("Host")
-            .or_else(|| headers.get("host"))
-            .map(String::as_str)
-            .unwrap_or(server_name);
-        stream = wrap_ws(stream, ws_host, path, headers).await?;
-    } else if is_grpc {
-        let svc = grpc_opts
-            .and_then(|g| g.grpc_service_name.as_deref())
-            .unwrap_or("GunService");
-        stream = wrap_grpc(stream, server_name, svc).await?;
-    }
-
+    stream = transport.wrap(stream, server_name).await?;
     // Build VMess AEAD request header
     let ckey = cmd_key(&uuid);
     let mut body_iv = [0u8; 16];

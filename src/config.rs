@@ -121,6 +121,10 @@ pub struct DnsConfig {
 pub struct WsOpts {
     #[serde(default)]
     pub path: Option<String>,
+    #[serde(default)]
+    pub host: Option<String>,
+    #[serde(default, rename = "v2ray-http-upgrade")]
+    pub http_upgrade: bool,
     #[serde(default, deserialize_with = "deserialize_string_map")]
     pub headers: HashMap<String, String>,
 }
@@ -169,7 +173,7 @@ pub struct ProxyConfig {
     pub alpn: Vec<String>,
     #[serde(default)]
     pub network: Option<String>,
-    #[serde(default, rename = "ws-opts")]
+    #[serde(default, rename = "ws-opts", alias = "httpupgrade-opts")]
     pub ws_opts: Option<WsOpts>,
     #[serde(default, rename = "grpc-opts")]
     pub grpc_opts: Option<GrpcOpts>,
@@ -800,10 +804,25 @@ fn parse_singbox_json(content: &str) -> io::Result<AppConfig> {
                     });
                     let transport = ob.get("transport");
                     let net_type = transport.and_then(|t| t.get("type")).and_then(|v| v.as_str()).map(str::to_owned);
-                    let ws_opts = if net_type.as_deref() == Some("ws") {
+                    let ws_opts = if matches!(net_type.as_deref(), Some("ws" | "httpupgrade")) {
                         Some(WsOpts {
                             path: transport.and_then(|t| t.get("path")).and_then(|v| v.as_str()).map(str::to_owned),
-                            headers: HashMap::new(),
+                            host: transport.and_then(|t| t.get("host")).and_then(|v| v.as_str()).map(str::to_owned),
+                            http_upgrade: false,
+                            headers: transport
+                                .and_then(|t| t.get("headers"))
+                                .and_then(|v| v.as_object())
+                                .into_iter()
+                                .flatten()
+                                .filter_map(|(name, value)| {
+                                    let header = if let Some(text) = value.as_str() {
+                                        text.to_owned()
+                                    } else {
+                                        value.as_array()?.iter().map(|v| v.as_str()).collect::<Option<Vec<_>>>()?.join(", ")
+                                    };
+                                    Some((name.clone(), header))
+                                })
+                                .collect(),
                         })
                     } else {
                         None
@@ -834,7 +853,7 @@ fn parse_singbox_json(content: &str) -> io::Result<AppConfig> {
                         tls: tls_enabled,
                         sni,
                         skip_cert_verify: skip_cert,
-                        alpn: if kind == "anytls" {
+                        alpn: if kind == "anytls" || net_type.as_deref() == Some("httpupgrade") {
                             tls_obj
                                 .and_then(|tls| tls.get("alpn"))
                                 .and_then(|alpn| alpn.as_array())
@@ -915,6 +934,7 @@ fn parse_singbox_json(content: &str) -> io::Result<AppConfig> {
                 ("domain", "DOMAIN"),
                 ("domain_suffix", "DOMAIN-SUFFIX"),
                 ("domain_keyword", "DOMAIN-KEYWORD"),
+                ("domain_regex", "DOMAIN-REGEX"),
                 ("ip_cidr", "IP-CIDR"),
                 ("geoip", "GEOIP"),
             ] {

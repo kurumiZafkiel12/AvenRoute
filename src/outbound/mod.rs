@@ -7,6 +7,7 @@ pub mod reality;
 pub mod shadowsocks;
 pub mod socks5;
 pub mod tls;
+mod transport;
 pub mod trojan;
 pub mod tuic;
 pub mod udp;
@@ -29,6 +30,8 @@ use crate::config::{ProxyConfig, ProxyGroupConfig};
 use crate::dns::DnsResolver;
 use crate::outbound::tls::BoxStream;
 use crate::route::Target;
+
+use transport::Transport;
 
 const MAX_GROUP_DEPTH: usize = 16;
 
@@ -458,6 +461,7 @@ impl OutboundManager {
                         "Trojan proxy missing `password`",
                     )
                 })?;
+                let transport = Transport::from_proxy(cfg)?;
                 let base = self.dial_transport(cfg, depth).await?;
                 trojan::connect_trojan_over(
                     base,
@@ -466,9 +470,7 @@ impl OutboundManager {
                     cfg.sni.as_deref(),
                     cfg.skip_cert_verify,
                     &cfg.alpn,
-                    cfg.network.as_deref(),
-                    cfg.ws_opts.as_ref(),
-                    cfg.grpc_opts.as_ref(),
+                    transport,
                     target,
                 )
                 .await
@@ -479,6 +481,7 @@ impl OutboundManager {
                 self.connect_anytls(cfg, &address, depth).await
             }
             "vless" => {
+                let transport = Transport::from_proxy(cfg)?;
                 let mut vision = false;
                 if let Some(flow) = cfg
                     .flow
@@ -487,10 +490,7 @@ impl OutboundManager {
                     .filter(|flow| !flow.is_empty())
                 {
                     vision = flow == vision::FLOW
-                        && cfg
-                            .network
-                            .as_deref()
-                            .is_none_or(|n| n.eq_ignore_ascii_case("tcp"))
+                        && matches!(transport, Transport::Tcp)
                         && cfg
                             .reality_opts
                             .as_ref()
@@ -515,9 +515,7 @@ impl OutboundManager {
                     cfg.sni.as_deref(),
                     cfg.skip_cert_verify,
                     &cfg.alpn,
-                    cfg.network.as_deref(),
-                    cfg.ws_opts.as_ref(),
-                    cfg.grpc_opts.as_ref(),
+                    transport,
                     cfg.reality_opts.as_ref(),
                     vision,
                     target,
@@ -537,9 +535,7 @@ impl OutboundManager {
                     cfg.sni.as_deref(),
                     cfg.skip_cert_verify,
                     &cfg.alpn,
-                    cfg.network.as_deref(),
-                    cfg.ws_opts.as_ref(),
-                    cfg.grpc_opts.as_ref(),
+                    Transport::from_proxy(cfg)?,
                     target,
                     &self.dns,
                 )

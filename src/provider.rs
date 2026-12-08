@@ -240,7 +240,18 @@ pub fn parse_rule_provider(content: &str, behavior: &str) -> Vec<RawRule> {
                 });
             }
             _ => {
-                // classical
+                // Classical regex syntax can include commas in quantifiers.
+                if let Some((kind, value)) = entry.split_once(',')
+                    && kind.trim().eq_ignore_ascii_case("DOMAIN-REGEX")
+                {
+                    rules.push(RawRule::Structured {
+                        kind: "DOMAIN-REGEX".to_owned(),
+                        value: value.trim().to_owned(),
+                        target: String::new(),
+                        no_resolve: true,
+                    });
+                    continue;
+                }
                 let parts: Vec<&str> = entry.split(',').map(|s| s.trim()).collect();
                 if parts.len() >= 2 {
                     let no_resolve = parts
@@ -273,5 +284,12 @@ mod tests {
         let cidr_text = "# comment\n192.168.0.0/16\n10.0.0.0/8\n";
         let cidr_rules = parse_rule_provider(cidr_text, "ipcidr");
         assert_eq!(cidr_rules.len(), 2);
+
+        let regex_rules = parse_rule_provider(
+            "payload:\n  - 'DOMAIN-REGEX,^[a-z]{2,4}[.]example[.]com$'\n",
+            "classical",
+        );
+        assert!(matches!(&regex_rules[..], [RawRule::Structured { kind, value, .. }]
+            if kind == "DOMAIN-REGEX" && value == "^[a-z]{2,4}[.]example[.]com$"));
     }
 }

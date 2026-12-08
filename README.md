@@ -39,22 +39,24 @@ With no arguments, AvenRoute starts with the built-in example TOML configuration
 - **Protocols**:
   - `socks5`, `http` / `https`
   - `ss` / `shadowsocks` (AEAD: `aes-128-gcm`, `aes-256-gcm`, `chacha20-ietf-poly1305`)
-  - `vmess` (AEAD: `auto` / `aes-128-gcm` / `chacha20-poly1305` / `none`, TCP / TLS / WS / gRPC)
-  - `trojan` (TLS + optional WS / gRPC)
+  - `vmess` (AEAD: `auto` / `aes-128-gcm` / `chacha20-poly1305` / `none`, TCP / TLS / WS / gRPC / HTTPUpgrade)
+  - `trojan` (TLS + optional WS / gRPC / HTTPUpgrade)
   - `anytls` (TCP, UDP-over-TCP v2, and TLS session reuse. Configure `server`, `port`, `password`, and optional `sni`.)
-  - `vless` (TCP / TLS / **XTLS Reality** + optional WS / **gRPC**)
+  - `vless` (TCP / TLS / **XTLS Reality** + optional WS / **gRPC** / HTTPUpgrade)
   - `hysteria2` / `hy2` (pure-Rust QUIC via `quinn`, HTTP/3 `/auth` + TCP stream framing)
   - `tuic` (TUIC v5 over pure-Rust QUIC via `quinn`, TLS keying material auth + Connect)
   - `wireguard` / `wg` (pure-Rust Noise_IKpsk2 + `smoltcp` userspace IP/TCP stack, no kernel driver required)
 - **Proxy Groups (`proxy-groups`)**: `select`, `url-test`, `fallback`, `load-balance`, nested groups with cycle detection, and `use:` expansion from `proxy-providers`.
 - Unsupported proxy types in imported YAML are gracefully preserved as placeholders with warnings instead of aborting startup.
 
+For HTTPUpgrade, use `network: httpupgrade` with `httpupgrade-opts` for `host`, `path` and additional `headers`. Mihomo profiles can also use `network: ws` with `ws-opts.v2ray-http-upgrade: true`.
+
 ### Windows TUN
 
 A Wintun adapter can forward IPv4 TCP and UDP packets through the routing rules. Enable `tun.enable` with `wintun.dll` beside the executable and run with administrator privileges. System routes must direct the desired traffic to the adapter and keep outbound connections on their physical route.
 
 ### Routing & Providers
-- **Rule Engine**: `DOMAIN` (O(1) hash map), `DOMAIN-SUFFIX` (reversed-label suffix trie), `DOMAIN-KEYWORD`, `IP-CIDR` / `IP-CIDR6` (with `no-resolve`), `DST-PORT`, `GEOIP` (MaxMind `Country.mmdb`), `RULE-SET`, and `MATCH`.
+- **Rule Engine**: `DOMAIN` (O(1) hash map), `DOMAIN-SUFFIX` (reversed-label suffix trie), `DOMAIN-KEYWORD`, `DOMAIN-REGEX`, `IP-CIDR` / `IP-CIDR6` (with `no-resolve`), `DST-PORT`, `GEOIP` (MaxMind `Country.mmdb`), `RULE-SET`, and `MATCH`.
 - **Modes**: `rule`, `global`, `direct` (hot-switchable via Clash API).
 - **DNS leak prevention**: proxied domains are forwarded directly to upstream proxies without local DNS lookup unless required by a non-`no-resolve` IP/GeoIP rule.
 - **Providers**: `proxy-providers` and `rule-providers` (`file` and `http` with local cache fallback; `domain`, `ipcidr`, and `classical` behaviors).

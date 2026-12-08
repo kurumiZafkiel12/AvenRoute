@@ -6,12 +6,13 @@ use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use uuid::Uuid;
 
-use crate::config::{GrpcOpts, RealityOpts, WsOpts};
-use crate::outbound::grpc::wrap_grpc;
+use crate::config::RealityOpts;
 use crate::outbound::reality::{connect_reality, connect_reality_stream};
-use crate::outbound::tls::{BoxStream, wrap_tls, wrap_ws};
+use crate::outbound::tls::{BoxStream, wrap_tls};
 use crate::outbound::vision::{FLOW, VisionStream};
 use crate::route::Target;
+
+use super::transport::Transport;
 
 enum VlessReadState {
     Header { buf: [u8; 2], pos: usize },
@@ -123,7 +124,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for VlessStream<S> {
     }
 }
 
-pub async fn connect_vless_over(
+pub(super) async fn connect_vless_over(
     mut stream: BoxStream,
     server: &str,
     uuid_str: &str,
@@ -131,9 +132,7 @@ pub async fn connect_vless_over(
     sni: Option<&str>,
     skip_cert_verify: bool,
     alpn: &[String],
-    network: Option<&str>,
-    ws_opts: Option<&WsOpts>,
-    grpc_opts: Option<&GrpcOpts>,
+    transport: Transport<'_>,
     reality_opts: Option<&RealityOpts>,
     vision: bool,
     target: &Target,
@@ -146,12 +145,7 @@ pub async fn connect_vless_over(
     })?;
 
     let server_name = sni.unwrap_or(server);
-    let is_grpc = network.is_some_and(|n| n.eq_ignore_ascii_case("grpc"));
-    let effective_alpn: Vec<String> = if alpn.is_empty() && is_grpc {
-        vec!["h2".to_owned()]
-    } else {
-        alpn.to_vec()
-    };
+    let effective_alpn = transport.alpn(alpn)?;
 
     let req = encode_request(uuid, target, vision)?;
     if vision {
@@ -189,23 +183,7 @@ pub async fn connect_vless_over(
         stream = wrap_tls(stream, server_name, skip_cert_verify, &effective_alpn).await?;
     }
 
-    if network.is_some_and(|n| n.eq_ignore_ascii_case("ws")) {
-        let path = ws_opts.and_then(|o| o.path.as_deref()).unwrap_or("/");
-        let empty = std::collections::HashMap::new();
-        let headers = ws_opts.map(|o| &o.headers).unwrap_or(&empty);
-        let ws_host = headers
-            .get("Host")
-            .or_else(|| headers.get("host"))
-            .map(String::as_str)
-            .unwrap_or(server_name);
-        stream = wrap_ws(stream, ws_host, path, headers).await?;
-    } else if is_grpc {
-        let svc = grpc_opts
-            .and_then(|g| g.grpc_service_name.as_deref())
-            .unwrap_or("GunService");
-        stream = wrap_grpc(stream, server_name, svc).await?;
-    }
-
+    stream = transport.wrap(stream, server_name).await?;
     stream.write_all(&req).await?;
     stream.flush().await?;
     Ok(Box::new(VlessStream::new(stream)))

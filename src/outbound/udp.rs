@@ -21,9 +21,11 @@ use crate::outbound::hysteria2::{dial_quic, encode_quic_varint};
 use crate::outbound::reality::connect_reality;
 use crate::outbound::shadowsocks::SsCipher;
 use crate::outbound::socks5::encode_socks_addr;
-use crate::outbound::tls::{BoxStream, connect_tcp, wrap_tls, wrap_ws};
+use crate::outbound::tls::{BoxStream, connect_tcp, wrap_tls};
 use crate::outbound::tuic::encode_tuic_addr;
 use crate::route::Target;
+
+use super::transport::Transport;
 
 const UDP_PROXY_TIMEOUT: Duration = Duration::from_secs(6);
 
@@ -396,24 +398,12 @@ async fn exchange_trojan_udp(
     payload: &[u8],
     dns: &DnsResolver,
 ) -> io::Result<Vec<u8>> {
+    let transport = Transport::from_proxy(cfg)?;
+    let alpn = transport.alpn(&cfg.alpn)?;
     let tcp = connect_tcp(&cfg.server, cfg.port, dns).await?;
     let sni = cfg.sni.as_deref().unwrap_or(&cfg.server);
-    let mut stream: BoxStream =
-        wrap_tls(Box::new(tcp), sni, cfg.skip_cert_verify, &cfg.alpn).await?;
-    if cfg
-        .network
-        .as_deref()
-        .is_some_and(|n| n.eq_ignore_ascii_case("ws"))
-    {
-        let path = cfg
-            .ws_opts
-            .as_ref()
-            .and_then(|w| w.path.as_deref())
-            .unwrap_or("/");
-        let empty = std::collections::HashMap::new();
-        let headers = cfg.ws_opts.as_ref().map(|w| &w.headers).unwrap_or(&empty);
-        stream = wrap_ws(stream, sni, path, headers).await?;
-    }
+    let base = wrap_tls(Box::new(tcp), sni, cfg.skip_cert_verify, &alpn).await?;
+    let mut stream = transport.wrap(base, sni).await?;
 
     let digest = Sha224::digest(password.as_bytes());
     let mut hex = String::with_capacity(56);
@@ -484,6 +474,8 @@ async fn exchange_vless_udp(
             format!("invalid VLESS UUID: {e}"),
         )
     })?;
+    let transport = Transport::from_proxy(cfg)?;
+    let alpn = transport.alpn(&cfg.alpn)?;
     let tcp = connect_tcp(&cfg.server, cfg.port, dns).await?;
     let mut stream: BoxStream = Box::new(tcp);
     let sni = cfg.sni.as_deref().unwrap_or(&cfg.server);
@@ -491,10 +483,12 @@ async fn exchange_vless_udp(
     if let Some(ropts) = &cfg.reality_opts
         && let Some(pbk) = ropts.public_key.as_deref()
     {
-        stream = connect_reality(stream, sni, pbk, ropts.short_id.as_deref(), &cfg.alpn).await?;
+        stream = connect_reality(stream, sni, pbk, ropts.short_id.as_deref(), &alpn).await?;
     } else if cfg.tls.unwrap_or(false) {
-        stream = wrap_tls(stream, sni, cfg.skip_cert_verify, &cfg.alpn).await?;
+        stream = wrap_tls(stream, sni, cfg.skip_cert_verify, &alpn).await?;
     }
+
+    let mut stream = transport.wrap(stream, sni).await?;
 
     let mut req = Vec::with_capacity(64 + payload.len());
     req.push(0x00);
