@@ -1,3 +1,4 @@
+mod anytls;
 pub mod direct;
 pub mod grpc;
 pub mod http;
@@ -81,6 +82,7 @@ struct ProxyGroupState {
 pub struct OutboundManager {
     entries: HashMap<String, OutboundEntry>,
     group_order: Vec<String>,
+    anytls_clients: HashMap<String, Arc<anytls::Client>>,
     delays: RwLock<HashMap<String, u16>>,
     dns: Arc<DnsResolver>,
     blocked_local_ports: Vec<u16>,
@@ -114,6 +116,7 @@ impl OutboundManager {
                     | "shadowsocks"
                     | "trojan"
                     | "vless"
+                    | "anytls"
                     | "vmess"
                     | "hysteria2"
                     | "hy2"
@@ -184,9 +187,22 @@ impl OutboundManager {
             entries.insert(group.name.clone(), OutboundEntry::Group(state));
         }
 
+        let anytls_clients = entries
+            .iter()
+            .filter_map(|(name, entry)| match entry {
+                OutboundEntry::Proxy(cfg)
+                    if cfg.proxy_type.trim().eq_ignore_ascii_case("anytls") =>
+                {
+                    Some((name.clone(), Arc::new(anytls::Client::new())))
+                }
+                _ => None,
+            })
+            .collect();
+
         Self {
             entries,
             group_order,
+            anytls_clients,
             delays: RwLock::new(HashMap::new()),
             dns,
             blocked_local_ports,
@@ -273,6 +289,17 @@ impl OutboundManager {
                 io::ErrorKind::PermissionDenied,
                 "rejected by routing rules",
             )),
+            OutboundEntry::Proxy(cfg) if self.anytls_clients.contains_key(&cfg.name) => {
+                if cfg.udp == Some(false) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        "AnyTLS UDP disabled",
+                    ));
+                }
+                let stream = self.connect_anytls(cfg, anytls::UDP_ADDRESS, 0).await?;
+                let reply = anytls::exchange_udp(stream, target, payload).await?;
+                Ok(Some(reply))
+            }
             OutboundEntry::Proxy(cfg) => {
                 let reply = udp::exchange_udp_via_proxy(cfg, target, payload, &self.dns).await?;
                 Ok(Some(reply))
@@ -341,6 +368,45 @@ impl OutboundManager {
         }
     }
 
+    async fn connect_anytls(
+        &self,
+        cfg: &ProxyConfig,
+        address: &[u8],
+        depth: usize,
+    ) -> io::Result<BoxStream> {
+        let password = cfg
+            .password
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "AnyTLS proxy missing `password`"))?;
+        if cfg.tls == Some(false)
+            || cfg.network.as_deref().is_some_and(|n| !n.eq_ignore_ascii_case("tcp"))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "AnyTLS requires TLS over TCP",
+            ));
+        }
+        let client = &self.anytls_clients[&cfg.name];
+        if let Some(stream) = client.reuse(address) {
+            return Ok(stream);
+        }
+        let sni = cfg.sni.as_deref().filter(|name| !name.is_empty()).unwrap_or(&cfg.server);
+        let stream = timeout(Duration::from_secs(10), async {
+            let base = self.dial_transport(cfg, depth).await?;
+            if let Some(opts) = &cfg.reality_opts {
+                let key = opts.public_key.as_deref().ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "AnyTLS REALITY requires a public key")
+                })?;
+                reality::connect_reality(base, sni, key, opts.short_id.as_deref(), &cfg.alpn).await
+            } else {
+                tls::wrap_tls(base, sni, cfg.skip_cert_verify, &cfg.alpn).await
+            }
+        })
+        .await??;
+        client.start(stream, password, address).await
+    }
+
     async fn connect_proxy(
         &self,
         cfg: &ProxyConfig,
@@ -406,6 +472,11 @@ impl OutboundManager {
                     target,
                 )
                 .await
+            }
+            "anytls" => {
+                let mut address = Vec::new();
+                socks5::encode_socks_addr(&mut address, target)?;
+                self.connect_anytls(cfg, &address, depth).await
             }
             "vless" => {
                 let mut vision = false;

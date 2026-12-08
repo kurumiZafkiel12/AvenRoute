@@ -3,6 +3,7 @@ mod config;
 mod dns;
 mod geoip;
 mod inbound;
+mod ip_device;
 mod outbound;
 mod provider;
 mod route;
@@ -208,7 +209,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
     if cfg.tun.enable {
         let tun_cfg = cfg.tun.clone();
-        let tun_router = Arc::clone(&router);
+        let tun_router = Arc::clone(&shared_router);
         tokio::spawn(async move {
             if let Err(err) = tun::start_tun(tun_cfg, tun_router).await {
                 eprintln!("[warn] TUN disabled: {err}");

@@ -777,7 +777,7 @@ fn parse_singbox_json(content: &str) -> io::Result<AppConfig> {
                     });
                 }
                 "shadowsocks" | "vmess" | "trojan" | "vless" | "hysteria2" | "tuic" | "wireguard"
-                | "socks" | "http" => {
+                | "socks" | "http" | "anytls" => {
                     let tls_obj = ob.get("tls");
                     let tls_enabled = tls_obj.and_then(|t| t.get("enabled")).and_then(|v| v.as_bool());
                     let sni = tls_obj
@@ -834,7 +834,17 @@ fn parse_singbox_json(content: &str) -> io::Result<AppConfig> {
                         tls: tls_enabled,
                         sni,
                         skip_cert_verify: skip_cert,
-                        alpn: Vec::new(),
+                        alpn: if kind == "anytls" {
+                            tls_obj
+                                .and_then(|tls| tls.get("alpn"))
+                                .and_then(|alpn| alpn.as_array())
+                                .into_iter()
+                                .flatten()
+                                .filter_map(|entry| entry.as_str().map(str::to_owned))
+                                .collect()
+                        } else {
+                            Vec::new()
+                        },
                         network: net_type,
                         ws_opts,
                         grpc_opts,

@@ -225,7 +225,7 @@ action = "reject"
             process.stdout.close()
 
 
-def smoke_mihomo_yaml(executable):
+def smoke_mihomo_yaml(executable, expected_version):
     with contextlib.ExitStack() as stack:
         echo_tcp = stack.enter_context(socketserver.ThreadingTCPServer(("127.0.0.1", 0), Echo))
         plain_http = stack.enter_context(socketserver.ThreadingTCPServer(("127.0.0.1", 0), PlainHttpHandler))
@@ -302,7 +302,7 @@ rules:
         )
         stack.callback(lambda: (proc.terminate(), proc.wait(timeout=5), proc.stdout.close()))
 
-        assert proc.stdout.readline().strip() == "AvenRoute 0.1.2"
+        assert proc.stdout.readline().strip() == f"AvenRoute {expected_version}"
         mixed_line = proc.stdout.readline().strip()
         api_line = proc.stdout.readline().strip()
         assert mixed_line.startswith("MIXED "), mixed_line
@@ -339,7 +339,7 @@ rules:
 
         # Clash API /version, /configs, /proxies, /rules, /connections
         st, ver = api_call(api_url, "/version", token="top-secret-token")
-        assert st == 200 and ver["version"] == "0.1.2" and ver["meta"] is True
+        assert st == 200 and ver["version"] == expected_version and ver["meta"] is True
 
         st, proxies = api_call(api_url, "/proxies", token="top-secret-token")
         assert st == 200 and proxies["proxies"]["Proxy"]["now"] == "UpstreamSocks"
@@ -366,4 +366,6 @@ rules:
 if __name__ == "__main__":
     exe = str(Path(sys.argv[1]).resolve())
     smoke_legacy_toml(exe)
-    smoke_mihomo_yaml(exe)
+    product, expected_version = subprocess.check_output([exe, "--version"], text=True).strip().split()
+    assert product == "AvenRoute"
+    smoke_mihomo_yaml(exe, expected_version)

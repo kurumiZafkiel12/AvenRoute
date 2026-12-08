@@ -1,71 +1,76 @@
 use std::io;
-use std::net::{Ipv4Addr, SocketAddr};
-use std::sync::Arc;
+#[cfg(any(windows, test))]
+use std::net::{Ipv4Addr, SocketAddrV4};
+use std::sync::{Arc, RwLock};
+
+#[cfg(any(windows, test))]
+mod tcp;
 
 use crate::config::TunConfig;
-use crate::route::{Router, Target};
+use crate::route::Router;
 
-/// Minimal parsed IPv4 packet view for TUN inspection and routing.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Ipv4HeaderInfo {
-    pub src: Ipv4Addr,
-    pub dst: Ipv4Addr,
-    pub protocol: u8,
-    pub header_len: usize,
-    pub src_port: u16,
-    pub dst_port: u16,
+#[cfg(windows)]
+use crate::route::Target;
+
+#[cfg(any(windows, test))]
+struct Ipv4UdpDatagram {
+    source: SocketAddrV4,
+    destination: SocketAddrV4,
+    payload: std::ops::Range<usize>,
 }
 
-pub fn parse_ipv4_packet(pkt: &[u8]) -> Option<Ipv4HeaderInfo> {
-    if pkt.len() < 20 || (pkt[0] >> 4) != 4 {
+#[cfg(any(windows, test))]
+fn parse_ipv4_udp_datagram(packet: &[u8]) -> Option<Ipv4UdpDatagram> {
+    use smoltcp::wire::{IpProtocol, Ipv4Packet, UdpPacket};
+
+    let ip = Ipv4Packet::new_checked(packet).ok()?;
+    if ip.version() != 4
+        || ip.header_len() < 20
+        || ip.next_header() != IpProtocol::Udp
+        || ip.more_frags()
+        || ip.frag_offset() != 0
+    {
         return None;
     }
-    let ihl = usize::from(pkt[0] & 0x0F) * 4;
-    if ihl < 20 || pkt.len() < ihl + 4 {
+    let udp = UdpPacket::new_checked(ip.payload()).ok()?;
+    if udp.dst_port() == 0 {
         return None;
     }
-    let protocol = pkt[9];
-    let src = Ipv4Addr::new(pkt[12], pkt[13], pkt[14], pkt[15]);
-    let dst = Ipv4Addr::new(pkt[16], pkt[17], pkt[18], pkt[19]);
-    let src_port = u16::from_be_bytes([pkt[ihl], pkt[ihl + 1]]);
-    let dst_port = u16::from_be_bytes([pkt[ihl + 2], pkt[ihl + 3]]);
-    Some(Ipv4HeaderInfo {
-        src,
-        dst,
-        protocol,
-        header_len: ihl,
-        src_port,
-        dst_port,
+    let payload_offset = usize::from(ip.header_len()) + 8;
+    Some(Ipv4UdpDatagram {
+        source: SocketAddrV4::new(ip.src_addr(), udp.src_port()),
+        destination: SocketAddrV4::new(ip.dst_addr(), udp.dst_port()),
+        payload: payload_offset..payload_offset + udp.payload().len(),
     })
 }
 
-pub fn build_ipv4_udp_packet(
-    src: Ipv4Addr,
-    src_port: u16,
-    dst: Ipv4Addr,
-    dst_port: u16,
+#[cfg(any(windows, test))]
+fn build_ipv4_udp_packet(
+    source: SocketAddrV4,
+    destination: SocketAddrV4,
     payload: &[u8],
-) -> Vec<u8> {
-    let udp_len = (8 + payload.len()) as u16;
-    let total_len = (20 + udp_len as usize) as u16;
-    let mut pkt = vec![0u8; total_len as usize];
+) -> Option<Vec<u8>> {
+    let total_len = u16::try_from(payload.len().checked_add(28)?).ok()?;
+    let udp_len = total_len - 20;
+    let mut pkt = vec![0u8; usize::from(total_len)];
     pkt[0] = 0x45; // IPv4, IHL=5
     pkt[2..4].copy_from_slice(&total_len.to_be_bytes());
     pkt[6] = 0x40; // DF
     pkt[8] = 64; // TTL
     pkt[9] = 17; // UDP
-    pkt[12..16].copy_from_slice(&src.octets());
-    pkt[16..20].copy_from_slice(&dst.octets());
+    pkt[12..16].copy_from_slice(&source.ip().octets());
+    pkt[16..20].copy_from_slice(&destination.ip().octets());
     let csum = ipv4_checksum(&pkt[..20]);
     pkt[10..12].copy_from_slice(&csum.to_be_bytes());
 
-    pkt[20..22].copy_from_slice(&src_port.to_be_bytes());
-    pkt[22..24].copy_from_slice(&dst_port.to_be_bytes());
+    pkt[20..22].copy_from_slice(&source.port().to_be_bytes());
+    pkt[22..24].copy_from_slice(&destination.port().to_be_bytes());
     pkt[24..26].copy_from_slice(&udp_len.to_be_bytes());
     pkt[28..].copy_from_slice(payload);
-    pkt
+    Some(pkt)
 }
 
+#[cfg(any(windows, test))]
 fn ipv4_checksum(header: &[u8]) -> u16 {
     let mut sum = 0u32;
     for chunk in header.chunks_exact(2) {
@@ -78,9 +83,15 @@ fn ipv4_checksum(header: &[u8]) -> u16 {
 }
 
 #[cfg(windows)]
-pub async fn start_tun(cfg: TunConfig, router: Arc<Router>) -> io::Result<()> {
+pub async fn start_tun(cfg: TunConfig, router: Arc<RwLock<Arc<Router>>>) -> io::Result<()> {
+    use std::future::{Future, poll_fn};
     use std::path::PathBuf;
     use std::process::Command;
+    use std::task::Poll;
+    use std::time::Duration;
+    use tokio::io::copy_bidirectional;
+    use tokio::sync::{Semaphore, mpsc};
+    use tokio::time::{Instant, sleep, timeout};
 
     let dll_candidates = [
         std::env::current_exe()
@@ -100,8 +111,12 @@ pub async fn start_tun(cfg: TunConfig, router: Arc<Router>) -> io::Result<()> {
         })?;
 
     let wintun = unsafe {
-        wintun::load_from_path(&dll_path)
-            .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("failed to load wintun.dll: {e}")))?
+        wintun::load_from_path(&dll_path).map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::Other,
+                format!("failed to load wintun.dll: {e}"),
+            )
+        })?
     };
     let dev_name = cfg.device.as_deref().unwrap_or("AvenRoute");
     let adapter = wintun::Adapter::create(&wintun, dev_name, "AvenRoute TUN", None)
@@ -141,70 +156,130 @@ pub async fn start_tun(cfg: TunConfig, router: Arc<Router>) -> io::Result<()> {
     let session = Arc::new(
         adapter
             .start_session(wintun::MAX_RING_CAPACITY)
-            .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("wintun start_session: {e}")))?,
+            .map_err(|e| {
+                io::Error::new(io::ErrorKind::Other, format!("wintun start_session: {e}"))
+            })?,
+    );
+    let _session_guard = SessionGuard(Arc::clone(&session));
+    let mut tcp = tcp::TcpLayer::new(
+        Ipv4Addr::new(198, 18, 0, 1),
+        usize::from(cfg.mtu.unwrap_or(1500).clamp(576, 1500)),
     );
     println!("TUN {dev_name} 198.18.0.1/16");
 
+    let (packet_tx, mut packet_rx) = mpsc::channel(256);
     let recv_session = Arc::clone(&session);
-    tokio::task::spawn_blocking(move || {
-        let rt = tokio::runtime::Handle::current();
-        loop {
-            match recv_session.receive_blocking() {
-                Ok(packet) => {
-                    let bytes = packet.bytes();
-                    if let Some(info) = parse_ipv4_packet(bytes) {
-                        // Handle UDP packets (e.g., DNS / QUIC) through Router + UDP-over-Proxy
-                        if info.protocol == 17 && bytes.len() > info.header_len + 8 {
-                            let payload = bytes[info.header_len + 8..].to_vec();
-                            let router_c = Arc::clone(&router);
-                            let send_s = Arc::clone(&recv_session);
-                            rt.spawn(async move {
-                                let Ok(target) = Target::new(&info.dst.to_string(), info.dst_port) else {
-                                    return;
-                                };
-                                let (outbound, effective, _) = router_c.decide(&target).await;
-                                if router_c.outbounds().is_reject(&outbound) {
-                                    return;
-                                }
-                                let reply_opt = match router_c
-                                    .outbounds()
-                                    .exchange_udp(&outbound, &effective, &payload)
-                                    .await
-                                {
-                                    Ok(Some(r)) => Some(r),
-                                    Ok(None) => direct_udp_exchange(&effective, &payload, router_c.outbounds().dns()).await.ok(),
-                                    Err(_) => None,
-                                };
-                                if let Some(reply) = reply_opt {
-                                    let raw = build_ipv4_udp_packet(
-                                        info.dst,
-                                        info.dst_port,
-                                        info.src,
-                                        info.src_port,
-                                        &reply,
-                                    );
-                                    if let Ok(mut out_pkt) = send_s.allocate_send_packet(raw.len() as u16) {
-                                        out_pkt.bytes_mut().copy_from_slice(&raw);
-                                        send_s.send_packet(out_pkt);
-                                    }
-                                }
-                            });
-                        }
-                    }
-                }
-                Err(_) => break,
+    let receive = tokio::task::spawn_blocking(move || -> io::Result<()> {
+        while !packet_tx.is_closed() {
+            let packet = recv_session.receive_blocking().map_err(io::Error::other)?;
+            match packet_tx.try_reserve() {
+                Ok(permit) => permit.send(packet.bytes().to_vec()),
+                Err(mpsc::error::TrySendError::Full(_)) => {}
+                Err(mpsc::error::TrySendError::Closed(_)) => break,
             }
         }
+        Ok(())
     });
 
-    // Keep adapter alive until shutdown
-    std::future::pending::<()>().await;
-    drop(adapter);
-    Ok(())
+    let udp_slots = Arc::new(Semaphore::new(64));
+    let mut timer = Box::pin(sleep(Duration::ZERO));
+    while let Some(packet) = tokio::select! {
+        packet = packet_rx.recv() => packet,
+        packet = poll_fn(|cx| {
+            tcp.drive(cx, |dest, mut client| {
+                let router = router.read().unwrap().clone();
+                tokio::spawn(async move {
+                    let Ok(target) = Target::new(&dest.ip().to_string(), dest.port()) else {
+                        return;
+                    };
+                    let (outbound, effective, _) = router.decide(&target).await;
+                    let Ok(Ok(mut upstream)) = timeout(
+                        Duration::from_secs(15),
+                        router.outbounds().connect(&outbound, &effective),
+                    ).await else {
+                        return;
+                    };
+                    let _ = copy_bidirectional(&mut client, &mut upstream).await;
+                }).abort_handle()
+            }, |raw| send_packet(&session, &raw));
+            if let Some(delay) = tcp.poll_delay() {
+                timer.as_mut().reset(Instant::now() + delay);
+                if timer.as_mut().poll(cx).is_ready() {
+                    cx.waker().wake_by_ref();
+                }
+            }
+            Poll::Pending::<Option<Vec<u8>>>
+        }) => packet,
+    } {
+        // The TCP path validates the entire packet before giving it to smoltcp.
+        if packet.first().is_some_and(|byte| byte >> 4 == 4) && packet.get(9) == Some(&6) {
+            tcp.ingest(packet);
+            continue;
+        }
+        let Some(datagram) = parse_ipv4_udp_datagram(&packet) else {
+            continue;
+        };
+        let Ok(permit) = Arc::clone(&udp_slots).try_acquire_owned() else {
+            continue;
+        };
+        let router = router.read().unwrap().clone();
+        let session = Arc::clone(&session);
+        let Ipv4UdpDatagram {
+            source,
+            destination,
+            payload,
+        } = datagram;
+        tokio::spawn(async move {
+            let _permit = permit;
+            let payload = &packet[payload];
+            let Ok(target) = Target::new(&destination.ip().to_string(), destination.port()) else {
+                return;
+            };
+            let (outbound, effective, _) = router.decide(&target).await;
+            let reply = match router
+                .outbounds()
+                .exchange_udp(&outbound, &effective, payload)
+                .await
+            {
+                Ok(Some(reply)) => reply,
+                Ok(None) => {
+                    let Ok(reply) =
+                        direct_udp_exchange(&effective, payload, router.outbounds().dns()).await
+                    else {
+                        return;
+                    };
+                    reply
+                }
+                Err(_) => return,
+            };
+            if let Some(raw) = build_ipv4_udp_packet(destination, source, &reply) {
+                send_packet(&session, &raw);
+            }
+        });
+    }
+    receive.await?
+}
+
+#[cfg(windows)]
+struct SessionGuard(Arc<wintun::Session>);
+
+#[cfg(windows)]
+impl Drop for SessionGuard {
+    fn drop(&mut self) {
+        let _ = self.0.shutdown();
+    }
+}
+
+#[cfg(windows)]
+fn send_packet(session: &Arc<wintun::Session>, raw: &[u8]) {
+    if let Ok(mut packet) = session.allocate_send_packet(raw.len() as u16) {
+        packet.bytes_mut().copy_from_slice(raw);
+        session.send_packet(packet);
+    }
 }
 
 #[cfg(not(windows))]
-pub async fn start_tun(_cfg: TunConfig, _router: Arc<Router>) -> io::Result<()> {
+pub async fn start_tun(_cfg: TunConfig, _router: Arc<RwLock<Arc<Router>>>) -> io::Result<()> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         "Wintun TUN mode is currently implemented for Windows x64",
@@ -217,6 +292,7 @@ async fn direct_udp_exchange(
     payload: &[u8],
     dns: &crate::dns::DnsResolver,
 ) -> io::Result<Vec<u8>> {
+    use std::net::SocketAddr;
     use std::time::Duration;
     use tokio::net::UdpSocket;
     use tokio::time::timeout;
@@ -228,7 +304,11 @@ async fn direct_udp_exchange(
     let dest = *addrs
         .first()
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no UDP dest"))?;
-    let bind = if dest.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" };
+    let bind = if dest.is_ipv4() {
+        "0.0.0.0:0"
+    } else {
+        "[::]:0"
+    };
     let sock = UdpSocket::bind(bind).await?;
     sock.connect(dest).await?;
     sock.send(payload).await?;
@@ -246,19 +326,26 @@ mod tests {
 
     #[test]
     fn builds_and_parses_ipv4_udp_packet() {
-        let pkt = build_ipv4_udp_packet(
-            Ipv4Addr::new(198, 18, 0, 2),
-            53000,
-            Ipv4Addr::new(8, 8, 8, 8),
-            53,
-            b"query",
-        );
-        let info = parse_ipv4_packet(&pkt).unwrap();
-        assert_eq!(info.src, Ipv4Addr::new(198, 18, 0, 2));
-        assert_eq!(info.dst, Ipv4Addr::new(8, 8, 8, 8));
-        assert_eq!(info.protocol, 17);
-        assert_eq!(info.src_port, 53000);
-        assert_eq!(info.dst_port, 53);
-        assert_eq!(&pkt[info.header_len + 8..], b"query");
+        let source = SocketAddrV4::new(Ipv4Addr::new(198, 18, 0, 2), 53000);
+        let destination = SocketAddrV4::new(Ipv4Addr::new(8, 8, 8, 8), 53);
+        let mut packet = build_ipv4_udp_packet(source, destination, b"query").unwrap();
+
+        // Extra bytes beyond the IPv4 packet must not be relayed.
+        packet.extend_from_slice(b"trailing bytes");
+        let parsed = parse_ipv4_udp_datagram(&packet).unwrap();
+        assert_eq!(parsed.source, source);
+        assert_eq!(parsed.destination, destination);
+        assert_eq!(&packet[parsed.payload], b"query");
+        assert!(parse_ipv4_udp_datagram(&packet[..32]).is_none());
+
+        let mut invalid_header = packet.clone();
+        invalid_header[0] = 0x44;
+        assert!(parse_ipv4_udp_datagram(&invalid_header).is_none());
+        let mut fragment = packet.clone();
+        fragment[6] = 0x20; // More fragments
+        assert!(parse_ipv4_udp_datagram(&fragment).is_none());
+        packet[24..26].copy_from_slice(&200u16.to_be_bytes());
+        assert!(parse_ipv4_udp_datagram(&packet).is_none());
+        assert!(build_ipv4_udp_packet(source, destination, &[0; 65_508]).is_none());
     }
 }
