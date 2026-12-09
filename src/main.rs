@@ -21,7 +21,7 @@ use tokio::task::JoinSet;
 
 use api::ApiState;
 use config::AuthCredential;
-use dns::DnsResolver;
+use dns::{DnsListener, DnsResolver};
 use geoip::GeoIpDb;
 use inbound::{ConnectionTracker, Inbound};
 use outbound::OutboundManager;
@@ -71,6 +71,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
         eprintln!("[warn] {warning}");
     }
 
+    if let Some(addr) = cfg.external_controller {
+        api::validate_bind(addr, cfg.secret.as_deref())?;
+    }
+
     // Bind listeners first so we know exact local ports (for loopback protection & API reporting)
     let socks_listener = match cfg.socks5 {
         Some(addr) => Some(TcpListener::bind(addr).await?),
@@ -90,6 +94,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
     };
 
     let mut blocked_local_ports = Vec::new();
+    let dns_listener = DnsListener::bind(&cfg.dns).await?;
+    if let Some(l) = &dns_listener {
+        blocked_local_ports.push(l.local_addr()?.port());
+    }
     let socks_port = if let Some(l) = &socks_listener {
         let p = l.local_addr()?.port();
         blocked_local_ports.push(p);
@@ -120,8 +128,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
         &cfg.proxy_providers,
         &cfg.rule_providers,
         base_dir.as_deref(),
+        cfg.strict_routing,
     )
-    .await;
+    .await?;
+    cfg.validate_policy_outbounds(&providers.proxy_sets)?;
     for warning in &providers.warnings {
         eprintln!("[warn] {warning}");
     }
@@ -170,7 +180,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
         cfg.mode,
         Arc::clone(&outbounds),
         geoip,
-    ));
+        cfg.strict_routing,
+    )?);
     for warning in &router.warnings {
         eprintln!("[warn] {warning}");
     }
@@ -196,24 +207,18 @@ async fn main() -> Result<(), Box<dyn Error>> {
     if let Some(l) = &mixed_listener {
         println!("MIXED {}", l.local_addr()?);
     }
+    if let Some(l) = &dns_listener {
+        println!("DNS {}", l.local_addr()?);
+    }
     if let Some(l) = &api_listener {
         println!("API {}", api::bind_info(l.local_addr()?));
     }
 
-    // Periodic health checks for url-test / fallback groups (reads latest hot-reloaded router)
-    if let Some(interval) = outbounds.auto_check_interval() {
-        let shared = Arc::clone(&shared_router);
-        tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(interval);
-            loop {
-                ticker.tick().await;
-                let current_outbounds = shared.read().ok().map(|r| Arc::clone(r.outbounds()));
-                if let Some(mgr) = current_outbounds {
-                    mgr.refresh_auto_groups().await;
-                }
-            }
-        });
-    }
+    let health_check_reload = Arc::new(tokio::sync::Notify::new());
+    tokio::spawn(run_health_checks(
+        Arc::clone(&shared_router),
+        Arc::clone(&health_check_reload),
+    ));
 
     if cfg.tun.enable {
         let tun_cfg = cfg.tun.clone();
@@ -226,6 +231,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
     }
 
     let mut servers = JoinSet::new();
+    if let Some(l) = dns_listener {
+        let r = Arc::clone(&shared_router);
+        servers.spawn(async move { l.serve(r).await });
+    }
     if let Some(l) = socks_listener {
         let r = Arc::clone(&shared_router);
         let s = Arc::clone(&slots);
@@ -250,6 +259,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     if let Some(l) = api_listener {
         let state = Arc::new(ApiState {
             router: Arc::clone(&shared_router),
+            health_check_reload,
             tracker: Arc::clone(&tracker),
             secret: cfg.secret,
             allow_lan: cfg.allow_lan,
@@ -275,6 +285,23 @@ async fn main() -> Result<(), Box<dyn Error>> {
     }
 
     Ok(())
+}
+
+async fn run_health_checks(
+    shared_router: Arc<RwLock<Arc<Router>>>,
+    reload: Arc<tokio::sync::Notify>,
+) {
+    loop {
+        let outbounds = match shared_router.read() {
+            Ok(router) => Arc::clone(router.outbounds()),
+            Err(_) => return,
+        };
+        tokio::select! {
+            biased;
+            _ = reload.notified() => {},
+            _ = outbounds.run_auto_checks() => return,
+        }
+    }
 }
 
 async fn serve_inbound(

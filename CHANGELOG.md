@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.4
+
+- Carry forward the XHTTP, encrypted DNS, VMess UDP and Mux.Cool, and REALITY profiles from 0.1.3-rc.3.
+- Add an optional BoringSSL Chrome profile for ordinary TLS TCP outbounds, and XUDP for Vision over VLESS TCP + REALITY.
+- Add IPv6 forwarding, DNS hijack and direct UDP flow reuse to Windows TUN; system routes still require manual configuration.
+- Add a local TCP/UDP DNS listener with Fake-IP, optional system DNS fallback, strict routing policy validation, and controller authentication and request limits.
+- Restart health-check scheduling on reload and probe nodes concurrently while preserving fallback priority.
+
 ## 0.0.4
 
 - Add pure-Rust UDP-over-Proxy support for `socks5`, `shadowsocks` (AEAD SIP004), `trojan`, `vless` (including Reality), `hysteria2` (QUIC datagram), and `tuic` v5 (QUIC datagram), wired into SOCKS5 `UDP ASSOCIATE`.

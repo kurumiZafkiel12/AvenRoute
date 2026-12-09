@@ -7,7 +7,7 @@ use ipnet::IpNet;
 use regex::{Regex, RegexBuilder};
 use serde_json::{Value, json};
 
-use crate::config::{RawRule, RouteMode};
+use crate::config::{RawRule, RouteMode, strict_policy_error};
 use crate::geoip::GeoIpDb;
 use crate::outbound::OutboundManager;
 use crate::outbound::tls::BoxStream;
@@ -194,12 +194,14 @@ pub struct Router {
     default_target: String,
     global_target: String,
     mode: RwLock<RouteMode>,
+    strict_routing: bool,
     outbounds: Arc<OutboundManager>,
     geoip: Arc<GeoIpDb>,
     pub warnings: Vec<String>,
 }
 
 impl Router {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         raw_rules: Vec<RawRule>,
         rule_sets: &HashMap<String, Vec<RawRule>>,
@@ -208,12 +210,34 @@ impl Router {
         mode: RouteMode,
         outbounds: Arc<OutboundManager>,
         geoip: Arc<GeoIpDb>,
-    ) -> Self {
+        strict_routing: bool,
+    ) -> io::Result<Self> {
         let mut stages: Vec<RuleStage> = Vec::new();
         let mut summaries: Vec<RuleSummary> = Vec::new();
         let mut warnings = Vec::new();
 
-        for raw in raw_rules {
+        let outbounds_snapshot = if strict_routing {
+            if let Some(warning) = outbounds.warnings.first() {
+                return Err(strict_policy_error(warning));
+            }
+            Some(outbounds.snapshot_proxies())
+        } else {
+            None
+        };
+        let validate_target = |name: &str| {
+            if let Some(snapshot) = &outbounds_snapshot
+                && !name.eq_ignore_ascii_case("DIRECT")
+                && !name.eq_ignore_ascii_case("REJECT")
+                && snapshot["proxies"].get(name).is_none()
+            {
+                return Err(strict_policy_error(format!("unknown outbound `{name}`")));
+            }
+            Ok(())
+        };
+        validate_target(&default_target)?;
+        validate_target(&global_target)?;
+        for (index, raw) in raw_rules.into_iter().enumerate() {
+            let first_summary = summaries.len();
             compile_raw_rule(
                 raw,
                 None,
@@ -221,19 +245,38 @@ impl Router {
                 &mut stages,
                 &mut summaries,
                 &mut warnings,
+                strict_routing,
             );
+            if strict_routing {
+                if let Some(warning) = warnings.first() {
+                    return Err(strict_policy_error(format!("rule #{}: {warning}", index + 1)));
+                }
+                for summary in &summaries[first_summary..] {
+                    validate_target(&summary.proxy)?;
+                }
+            }
+        }
+        if strict_routing && geoip.loaded_path().is_none()
+            && stages.iter().any(|stage| matches!(stage, RuleStage::GeoIp { .. }))
+        {
+            return Err(strict_policy_error("GEOIP rules require a loaded GeoIP database"));
         }
 
-        Self {
+        Ok(Self {
             stages,
             summaries,
             default_target,
             global_target,
             mode: RwLock::new(mode),
+            strict_routing,
             outbounds,
             geoip,
             warnings,
-        }
+        })
+    }
+
+    pub fn strict_routing(&self) -> bool {
+        self.strict_routing
     }
 
     pub fn mode(&self) -> RouteMode {
@@ -427,6 +470,7 @@ fn compile_raw_rule(
     stages: &mut Vec<RuleStage>,
     summaries: &mut Vec<RuleSummary>,
     warnings: &mut Vec<String>,
+    strict: bool,
 ) {
     let (kind, value, target, no_resolve) = match raw {
         RawRule::Structured {
@@ -441,6 +485,9 @@ fn compile_raw_rule(
         RawRule::Mihomo(line) => {
             let parts: Vec<&str> = line.split(',').map(|s| s.trim()).collect();
             if parts.is_empty() || parts[0].is_empty() {
+                if strict {
+                    warnings.push("empty rule type".to_owned());
+                }
                 return;
             }
             let kind = parts[0].to_ascii_uppercase();
@@ -455,6 +502,10 @@ fn compile_raw_rule(
                 };
                 (kind, pattern.trim().to_owned(), override_target.unwrap_or(target.trim()).to_owned(), false)
             } else if kind == "MATCH" || kind == "FINAL" {
+                if strict && (parts.len() != 2 || parts[1].is_empty()) {
+                    warnings.push(format!("{kind} requires exactly one outbound target"));
+                    return;
+                }
                 let target = parts
                     .get(1)
                     .copied()
@@ -462,6 +513,14 @@ fn compile_raw_rule(
                     .to_owned();
                 (kind, String::new(), target, false)
             } else if parts.len() >= 3 {
+                if strict && (parts[1].is_empty() || parts[2].is_empty()
+                    || (parts.len() > 3 && !(parts.len() == 4
+                        && allows_no_resolve(&kind)
+                        && parts[3].eq_ignore_ascii_case("no-resolve"))))
+                {
+                    warnings.push(format!("malformed {kind} rule: empty field or unsupported modifier"));
+                    return;
+                }
                 let no_resolve = parts
                     .iter()
                     .skip(3)
@@ -480,6 +539,9 @@ fn compile_raw_rule(
     };
 
     match kind.as_str() {
+        "RULE-SET" if override_target.is_some() => {
+            warnings.push("nested RULE-SET is unsupported".to_owned());
+        }
         "RULE-SET" => {
             if let Some(provider_rules) = rule_sets.get(&value) {
                 summaries.push(RuleSummary {
@@ -495,7 +557,12 @@ fn compile_raw_rule(
                         stages,
                         &mut Vec::new(), // Don't bloat /rules summary with 50k expanded lines
                         warnings,
+                        strict,
                     );
+                    if strict && let Some(warning) = warnings.last_mut() {
+                        *warning = format!("rule-provider `{value}`: {warning}");
+                        return;
+                    }
                 }
             } else {
                 warnings.push(format!("rule references unknown rule-provider `{value}`"));
@@ -585,6 +652,10 @@ fn compile_raw_rule(
         },
         "GEOIP" => {
             let code = value.trim().to_ascii_uppercase();
+            if strict && (code.len() != 2 || !code.bytes().all(|b| b.is_ascii_uppercase())) {
+                warnings.push(format!("unsupported GEOIP country code `{value}`"));
+                return;
+            }
             if !code.is_empty() {
                 summaries.push(RuleSummary {
                     rule_type: "GeoIP".to_owned(),
@@ -599,6 +670,7 @@ fn compile_raw_rule(
             }
         }
         "DST-PORT" => match value.trim().parse::<u16>() {
+            Ok(0) if strict => warnings.push("DST-PORT must be nonzero".to_owned()),
             Ok(port) => {
                 summaries.push(RuleSummary {
                     rule_type: "DstPort".to_owned(),
@@ -621,6 +693,10 @@ fn compile_raw_rule(
             warnings.push(format!("ignored unsupported rule type `{other}`"));
         }
     }
+}
+
+pub(crate) fn allows_no_resolve(kind: &str) -> bool {
+    matches!(kind, "IP-CIDR" | "IP-CIDR6" | "GEOIP")
 }
 
 #[cfg(test)]
@@ -658,7 +734,8 @@ mod tests {
             RouteMode::Rule,
             outbounds,
             geoip,
-        );
+            false,
+        ).unwrap();
 
         let (out1, _, _) = router
             .decide(&Target::new("mail.google.com", 443).unwrap())

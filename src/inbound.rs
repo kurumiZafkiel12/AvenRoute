@@ -399,16 +399,7 @@ async fn handle_socks5_udp(
                             let _ = client_udp.send_to(&wrapped, src).await;
                         }
                         Ok(None) => {
-                            let dest_addrs = match effective_target.ip() {
-                                Some(ip) => vec![SocketAddr::new(ip, effective_target.port())],
-                                None => router
-                                    .outbounds()
-                                    .dns()
-                                    .resolve(&effective_target.dns_name(), effective_target.port())
-                                    .await
-                                    .unwrap_or_default(),
-                            };
-                            if let Some(dest) = dest_addrs.first() {
+                            if let Ok(dest) = router.outbounds().resolve_direct_udp(&effective_target).await {
                                 let _ = upstream_udp.send_to(payload, dest).await;
                             }
                         }

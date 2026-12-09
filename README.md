@@ -34,7 +34,7 @@ With no arguments, AvenRoute starts with the built-in example TOML configuration
 - **HTTP (`port`)**: `CONNECT` tunneling, plain HTTP forwarding (`GET`/`POST`/...), and optional Basic `Proxy-Authorization`.
 - **`allow-lan` & `bind-address`**: bind to loopback or LAN interfaces (`0.0.0.0` / `*` / custom IP).
 
-### Outbound Protocols & Proxy Groups (100% Pure Rust)
+### Outbound Protocols & Proxy Groups
 - **Built-in**: `DIRECT`, `REJECT`, `PASS` (with local listener loopback protection).
 - **Protocols**:
   - `socks5`, `http` / `https`
@@ -59,24 +59,34 @@ For REALITY outbounds, `client-fingerprint: chrome` or `chrome102` selects a Chr
 
 ### Windows TUN
 
-A Wintun adapter can forward IPv4 TCP and UDP packets through the routing rules. Enable `tun.enable` with `wintun.dll` beside the executable and run with administrator privileges. System routes must direct the desired traffic to the adapter and keep outbound connections on their physical route. Enable `tun.sniff-tcp` to use HTTP/1 Host and TLS SNI for domain rules. The destination IP and received bytes are preserved. Existing Fake-IP mappings take priority. The optional lookup reads up to 16 KiB for up to 350 ms.
+A Wintun adapter can forward IPv4 and IPv6 TCP and UDP packets through the routing rules. Direct UDP reuses a socket per flow until idle. IPv6 extension headers and fragmented packets are not handled. Enable `tun.enable` with `wintun.dll` beside the executable and run with administrator privileges. `auto-route` is not implemented: system routes must direct the desired traffic to the adapter and keep outbound connections on their physical route. For traffic already reaching TUN, `dns-hijack: ["any:53", "tcp://any:53"]` sends UDP and TCP DNS respectively to the built-in resolver.
+
+Enable `tun.sniff-tcp` to use HTTP/1 Host and TLS SNI for domain rules. The original destination and received bytes are preserved; an existing Fake-IP mapping takes priority.
 
 ### Routing & Providers
 - **Rule Engine**: `DOMAIN` (O(1) hash map), `DOMAIN-SUFFIX` (reversed-label suffix trie), `DOMAIN-KEYWORD`, `DOMAIN-REGEX`, `IP-CIDR` / `IP-CIDR6` (with `no-resolve`), `DST-PORT`, `GEOIP` (MaxMind `Country.mmdb`), `RULE-SET`, and `MATCH`.
 - **Modes**: `rule`, `global`, `direct` (hot-switchable via Clash API).
 - **DNS leak prevention**: proxied domains are forwarded directly to upstream proxies without local DNS lookup unless required by a non-`no-resolve` IP/GeoIP rule.
 - **Providers**: `proxy-providers` and `rule-providers` (`file` and `http` with local cache fallback; `domain`, `ipcidr`, and `classical` behaviors).
+- **Strict Mihomo routing**: set `strict-routing: true` to reject invalid policy on startup or reload and reject unmatched traffic instead of using the compatibility default of `DIRECT`. Use an explicit `MATCH` rule if you want a different fallback.
 
 ### DNS & Clash External Controller API
 - **Built-in DNS (`dns`)**: UDP, DoH (`https://...`), DoT (`tls://...`), and DoQ (`quic://...`) upstreams with in-memory TTL cache, plus Fake-IP mapping (`enhanced-mode: fake-ip`, `fake-ip-range`, `fake-ip-filter`).
   - `nameserver-policy` accepts exact domains, one-level wildcards such as `*.example.com`, and domain suffixes such as `+.example.com`. It also accepts `rule-set:provider-name` for domain rules in a provider and `geosite:category` when `dns.geosite-path` points to a local V2Ray-format `geosite.dat`. Set each value to one server or a list of servers. A matched query stays within its policy list even on failure.
   - DoT and DoQ use certificate verification and port 853 by default. Numeric UDP entries in `default-nameserver` bootstrap their server hostnames. When those entries are absent, the system resolver can resolve the upstream hostname. Use `system` explicitly in a policy or upstream list if desired.
+- Enable the local UDP/TCP DNS service with `dns.enable: true` and `dns.listen: 127.0.0.1:1053` (nested YAML keys). Point your DNS client to that address to use Fake-IP. Set `dns.system-resolver-fallback: false` to disable system DNS fallback.
 - **External Controller (`external-controller` + `secret`)**: CORS-enabled Clash RESTful API compatible with MetaCubeXD / Yacd:
   - `GET /version`
   - `GET /configs`, `PATCH /configs`
   - `GET /proxies`, `GET /proxies/{name}`, `PUT /proxies/{name}`, `GET /proxies/{name}/delay`
   - `GET /rules`
   - `GET /connections`
+
+A controller bound outside loopback requires a nonblank `secret`.
+
+For supported ordinary TLS TCP outbounds (HTTPS, Trojan, AnyTLS, VLESS and VMess), build with `cargo build --release --locked --features chrome-tls` and set `client-fingerprint: chrome`. The optional BoringSSL backend requires a C/C++ toolchain, CMake and libclang. Without the feature, the default rustls backend is unchanged and the setting produces a warning. QUIC, UDP relay, and REALITY do not use this ordinary TLS profile.
+
+Vision UDP is supported for VLESS over TCP + REALITY via XUDP. The current exchange opens a connection for each request and returns one reply; it does not pool Vision UDP sessions.
 
 ## Verify on Windows
 

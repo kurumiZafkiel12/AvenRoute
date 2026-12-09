@@ -18,7 +18,7 @@ use uuid::Uuid;
 
 use crate::config::ProxyConfig;
 use crate::dns::DnsResolver;
-use crate::outbound::tls::{BoxStream, connect_tcp, wrap_tls};
+use crate::outbound::tls::{BoxStream, connect_tcp, wrap_profiled_tls};
 use crate::route::Target;
 
 use super::transport::Transport;
@@ -548,7 +548,15 @@ async fn open_session(
     let server_name = cfg.sni.as_deref().unwrap_or(&cfg.server);
     let mut stream: BoxStream = Box::new(connect_tcp(&cfg.server, cfg.port, dns).await?);
     if cfg.tls.unwrap_or(false) {
-        stream = wrap_tls(stream, server_name, cfg.skip_cert_verify, &effective_alpn).await?;
+        stream = wrap_profiled_tls(
+            stream,
+            server_name,
+            cfg.skip_cert_verify,
+            &effective_alpn,
+            cfg.client_fingerprint.as_deref(),
+            matches!(transport, Transport::WebSocket(_)),
+        )
+        .await?;
     }
     let mut stream = transport.wrap(stream, server_name).await?;
     // Build VMess AEAD request header

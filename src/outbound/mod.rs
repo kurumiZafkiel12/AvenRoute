@@ -24,9 +24,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
+use futures_util::stream::{self, StreamExt};
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::time::timeout;
+use tokio::sync::Semaphore;
+use tokio::time::{self, timeout};
 
 use crate::config::{ProxyConfig, ProxyGroupConfig};
 use crate::dns::DnsResolver;
@@ -36,6 +38,47 @@ use crate::route::Target;
 use transport::Transport;
 
 const MAX_GROUP_DEPTH: usize = 16;
+const AUTO_PROBE_CONCURRENCY: usize = 8;
+
+// Only these outbound paths dial the proxy server through OutboundManager::dial_transport.
+fn check_dialer_proxy(cfg: &ProxyConfig, udp: bool) -> io::Result<()> {
+    let Some(hop) = cfg.dialer_proxy.as_deref() else {
+        return Ok(());
+    };
+    if hop.trim().is_empty() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "empty dialer-proxy"));
+    }
+    let kind = cfg.proxy_type.trim().to_ascii_lowercase();
+    let supported = match kind.as_str() {
+        "anytls" => true,
+        "ss" | "shadowsocks" | "trojan" | "vless" => !udp,
+        _ => false,
+    };
+    if !supported {
+        let protocol = if udp { "UDP" } else { "TCP" };
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!("dialer-proxy is not supported for {kind} {protocol}"),
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_dialer_proxy(cfg: &ProxyConfig) -> io::Result<()> {
+    check_dialer_proxy(cfg, false)?;
+    // Omitted UDP leaves TCP-only chains valid. Runtime still checks every UDP request.
+    if cfg.udp == Some(true) {
+        check_dialer_proxy(cfg, true)?;
+    }
+    Ok(())
+}
+
+fn check_udp_enabled(cfg: &ProxyConfig) -> io::Result<()> {
+    if cfg.udp == Some(false) {
+        return Err(io::Error::new(io::ErrorKind::Unsupported, "proxy UDP disabled"));
+    }
+    Ok(())
+}
 
 #[derive(Clone)]
 enum OutboundEntry {
@@ -134,12 +177,40 @@ impl OutboundManager {
                 if proxy.mux && ptype != "vmess" {
                     warnings.push(format!("proxy `{}` uses mux, which is only supported by VMess", proxy.name));
                 }
-                if proxy.client_fingerprint.as_deref().is_some_and(|value| {
-                    !matches!(value.trim(), "" | "auto" | "native")
-                }) && !(matches!(ptype.as_str(), "vless" | "anytls")
-                    && proxy.reality_opts.as_ref().and_then(|options| options.public_key.as_ref()).is_some())
-                {
-                    warnings.push(format!("proxy `{}` uses client-fingerprint, which currently requires REALITY", proxy.name));
+                if let Some(fp) = proxy.client_fingerprint.as_deref().map(str::trim).filter(|s| {
+                    !matches!(s.to_ascii_lowercase().as_str(), "" | "auto" | "native")
+                }) {
+                    let uses_tls = match ptype.as_str() {
+                        "http" | "https" => proxy.tls.unwrap_or(ptype == "https"),
+                        "vless" | "vmess" => proxy.tls == Some(true),
+                        "anytls" => proxy.tls != Some(false),
+                        "trojan" => true,
+                        _ => false,
+                    };
+                    let reality = (ptype == "anytls" && proxy.reality_opts.is_some())
+                        || (ptype == "vless" && proxy.reality_opts.as_ref().is_some_and(|opts| opts.public_key.is_some()));
+                    let reason = if reality {
+                        if !matches!(fp.to_ascii_lowercase().as_str(), "chrome" | "chrome102") {
+                            warnings.push(format!("proxy `{}`: unsupported REALITY client-fingerprint `{fp}`; use native, auto, chrome or chrome102", proxy.name));
+                        }
+                        None
+                    } else if matches!(ptype.as_str(), "hysteria2" | "hy2" | "tuic") {
+                        Some("the QUIC TLS backend does not support browser profiles")
+                    } else if !uses_tls {
+                        Some("TLS is not enabled for this proxy")
+                    } else if !tls::is_chrome_profile(fp) {
+                        Some("only Chrome is supported; using the default rustls backend")
+                    } else if !tls::chrome_profile_enabled(fp) {
+                        Some("this build does not enable the chrome-tls feature; using rustls")
+                    } else {
+                        if matches!(ptype.as_str(), "trojan" | "vless") && proxy.udp == Some(true) {
+                            warnings.push(format!("proxy `{}`: client-fingerprint `{fp}` applies to TCP connections only; UDP relay still uses rustls", proxy.name));
+                        }
+                        None
+                    };
+                    if let Some(reason) = reason {
+                        warnings.push(format!("proxy `{}`: ignoring client-fingerprint `{fp}`: {reason}; remove the option to suppress this warning", proxy.name));
+                    }
                 }
                 entries.insert(proxy.name.clone(), OutboundEntry::Proxy(proxy));
             } else {
@@ -319,12 +390,8 @@ impl OutboundManager {
                 "rejected by routing rules",
             )),
             OutboundEntry::Proxy(cfg) if self.anytls_clients.contains_key(&cfg.name) => {
-                if cfg.udp == Some(false) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::Unsupported,
-                        "AnyTLS UDP disabled",
-                    ));
-                }
+                check_udp_enabled(cfg)?;
+                check_dialer_proxy(cfg, true)?;
                 let stream = self.connect_anytls(cfg, anytls::UDP_ADDRESS, 0).await?;
                 let reply = anytls::exchange_udp(stream, target, payload).await?;
                 Ok(Some(reply))
@@ -345,7 +412,7 @@ impl OutboundManager {
     }
 
     async fn dial_transport(&self, cfg: &ProxyConfig, depth: usize) -> io::Result<BoxStream> {
-        if let Some(dialer) = cfg.dialer_proxy.as_deref().filter(|s| !s.trim().is_empty()) {
+        if let Some(dialer) = cfg.dialer_proxy.as_deref() {
             if depth >= MAX_GROUP_DEPTH {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -427,9 +494,25 @@ impl OutboundManager {
                 let key = opts.public_key.as_deref().ok_or_else(|| {
                     io::Error::new(io::ErrorKind::InvalidInput, "AnyTLS REALITY requires a public key")
                 })?;
-                reality::connect_reality(base, sni, key, opts.short_id.as_deref(), &cfg.alpn, cfg.client_fingerprint.as_deref()).await
+                reality::connect_reality(
+                    base,
+                    sni,
+                    key,
+                    opts.short_id.as_deref(),
+                    &cfg.alpn,
+                    cfg.client_fingerprint.as_deref(),
+                )
+                .await
             } else {
-                tls::wrap_tls(base, sni, cfg.skip_cert_verify, &cfg.alpn).await
+                tls::wrap_profiled_tls(
+                    base,
+                    sni,
+                    cfg.skip_cert_verify,
+                    &cfg.alpn,
+                    cfg.client_fingerprint.as_deref(),
+                    false,
+                )
+                .await
             }
         })
         .await??;
@@ -442,6 +525,7 @@ impl OutboundManager {
         target: &Target,
         depth: usize,
     ) -> io::Result<BoxStream> {
+        check_dialer_proxy(cfg, false)?;
         let ptype = cfg.proxy_type.trim().to_ascii_lowercase();
         match ptype.as_str() {
             "socks5" | "socks" => {
@@ -465,6 +549,7 @@ impl OutboundManager {
                     use_tls,
                     cfg.sni.as_deref(),
                     cfg.skip_cert_verify,
+                    cfg.client_fingerprint.as_deref(),
                     target,
                     &self.dns,
                 )
@@ -495,6 +580,7 @@ impl OutboundManager {
                     password,
                     cfg.sni.as_deref(),
                     cfg.skip_cert_verify,
+                    cfg.client_fingerprint.as_deref(),
                     &cfg.alpn,
                     transport,
                     target,
@@ -540,11 +626,11 @@ impl OutboundManager {
                     cfg.tls.unwrap_or(false),
                     cfg.sni.as_deref(),
                     cfg.skip_cert_verify,
+                    cfg.client_fingerprint.as_deref(),
                     &cfg.alpn,
                     transport,
                     cfg.reality_opts.as_ref(),
                     vision,
-                    cfg.client_fingerprint.as_deref(),
                     target,
                 )
                 .await
@@ -704,58 +790,68 @@ impl OutboundManager {
         Ok(elapsed)
     }
 
-    pub async fn refresh_auto_groups(&self) {
-        let auto_groups: Vec<(String, Arc<ProxyGroupState>)> = self
-            .entries
-            .iter()
-            .filter_map(|(name, entry)| match entry {
-                OutboundEntry::Group(state)
-                    if matches!(state.kind, GroupKind::UrlTest | GroupKind::Fallback) =>
-                {
-                    Some((name.clone(), Arc::clone(state)))
-                }
-                _ => None,
-            })
-            .collect();
-
-        for (_group_name, group) in auto_groups {
-            let mut best: Option<(String, u16)> = None;
-            for member in &group.members {
-                if let Ok(delay) = self.test_delay(member, &group.test_url, 4000).await {
-                    match group.kind {
-                        GroupKind::Fallback => {
-                            best = Some((member.clone(), delay));
-                            break;
-                        }
-                        GroupKind::UrlTest => {
-                            if best.as_ref().is_none_or(|(_, d)| delay < *d) {
-                                best = Some((member.clone(), delay));
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            if let Some((winner, _)) = best
-                && let Ok(mut sel) = group.selected.write()
+    /// Run one independent timer per automatic group. The caller cancels this
+    /// future on reload, dropping any in-flight probes for this manager.
+    pub async fn run_auto_checks(&self) {
+        let slots = Semaphore::new(AUTO_PROBE_CONCURRENCY);
+        futures_util::future::join_all(self.entries.values().filter_map(|entry| match entry {
+            OutboundEntry::Group(group)
+                if matches!(group.kind, GroupKind::UrlTest | GroupKind::Fallback) =>
             {
-                *sel = winner;
+                let slots = &slots;
+                Some(async move {
+                    let mut ticker = time::interval(group.interval);
+                    ticker.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+                    loop {
+                        ticker.tick().await;
+                        self.refresh_auto_group(group, slots).await;
+                    }
+                })
             }
-        }
+            _ => None,
+        }))
+        .await;
+        // With no automatic groups, wait for the caller to cancel on reload.
+        std::future::pending::<()>().await;
     }
 
-    pub fn auto_check_interval(&self) -> Option<Duration> {
-        self.entries
-            .values()
-            .filter_map(|entry| match entry {
-                OutboundEntry::Group(state)
-                    if matches!(state.kind, GroupKind::UrlTest | GroupKind::Fallback) =>
-                {
-                    Some(state.interval)
+    async fn refresh_auto_group(&self, group: &ProxyGroupState, slots: &Semaphore) {
+        let probes = stream::iter(0..group.members.len()).map(|index| async move {
+            let _slot = slots.acquire().await.expect("probe semaphore is never closed");
+            let delay = self.test_delay(&group.members[index], &group.test_url, 4000).await.ok();
+            (index, delay)
+        });
+        let winner = match group.kind {
+            GroupKind::Fallback => {
+                // Consume results in member order, then drop speculative probes.
+                let mut ordered = probes.buffered(AUTO_PROBE_CONCURRENCY);
+                let mut winner = None;
+                while let Some((index, delay)) = ordered.next().await {
+                    if delay.is_some() {
+                        winner = Some(index);
+                        break;
+                    }
                 }
-                _ => None,
-            })
-            .min()
+                winner
+            }
+            GroupKind::UrlTest => {
+                let mut unordered = probes.buffer_unordered(AUTO_PROBE_CONCURRENCY);
+                let mut best = None;
+                while let Some((index, delay)) = unordered.next().await {
+                    if let Some(delay) = delay {
+                        let candidate = (delay, index);
+                        best = Some(best.map_or(candidate, |old| candidate.min(old)));
+                    }
+                }
+                best.map(|(_, index)| index)
+            }
+            _ => None,
+        };
+        if let Some(index) = winner
+            && let Ok(mut selected) = group.selected.write()
+        {
+            selected.clone_from(&group.members[index]);
+        }
     }
 
     pub fn snapshot_proxies(&self) -> Value {
@@ -880,6 +976,169 @@ fn parse_http_url(url: &str) -> io::Result<(bool, String, u16, String)> {
 mod tests {
     use super::*;
 
+    fn chained_config(kind: &str, udp: &str) -> crate::config::AppConfig {
+        crate::config::load_config(
+            Some(std::path::Path::new("test.yaml")),
+            &format!(
+                "strict-routing: true\nproxies:\n  - {{name: relay, type: {kind}, server: example.invalid, port: 443, dialer-proxy: DIRECT{udp}}}\n"
+            ),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn strict_dialer_proxy_rejects_unsupported_tcp_chains() {
+        for kind in ["socks", "socks5", "http", "https", "vmess", "hy2", "tuic", "wg"] {
+            let err = chained_config(kind, ", udp: false")
+                .validate_policy_outbounds(&HashMap::new())
+                .unwrap_err();
+            assert!(err.to_string().contains("dialer-proxy"), "{kind}: {err}");
+            assert!(err.to_string().contains("TCP"), "{kind}: {err}");
+        }
+    }
+
+    #[test]
+    fn strict_dialer_proxy_rejects_unsupported_udp_chains() {
+        for kind in ["ss", "trojan", "vless"] {
+            let err = chained_config(kind, ", udp: true")
+                .validate_policy_outbounds(&HashMap::new())
+                .unwrap_err();
+            assert!(err.to_string().contains("dialer-proxy"), "{kind}: {err}");
+            assert!(err.to_string().contains("UDP"), "{kind}: {err}");
+        }
+    }
+
+    #[test]
+    fn strict_dialer_proxy_accepts_supported_chains() {
+        for (kind, udp) in [("ss", ""), ("trojan", ", udp: false"), ("vless", ""), ("anytls", ", udp: true")] {
+            chained_config(kind, udp)
+                .validate_policy_outbounds(&HashMap::new())
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn vision_udp_checks_policy_before_parsing_credentials() {
+        let mut cfg = chained_config("vless", "").proxies.pop().unwrap();
+        cfg.flow = Some(vision::FLOW.to_owned());
+        cfg.reality_opts = Some(crate::config::RealityOpts {
+            public_key: Some("dummy".to_owned()),
+            ..Default::default()
+        });
+        // Missing UUID prevents any dial even if a policy guard regresses.
+        let dns = DnsResolver::new(&crate::config::DnsConfig::default());
+        let target = Target::new("target.invalid", 443).unwrap();
+        let err = udp::exchange_udp_via_proxy(&cfg, &target, &[], &dns)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+        assert!(err.to_string().contains("dialer-proxy"));
+
+        cfg.dialer_proxy = None;
+        cfg.udp = Some(false);
+        let err = udp::exchange_udp_via_proxy(&cfg, &target, &[], &dns)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+        assert!(err.to_string().contains("disabled"));
+    }
+
+    #[cfg(feature = "chrome-tls")]
+    #[tokio::test]
+    async fn https_chrome_profile_emits_grease_and_offers_only_http1() {
+        use tokio::io::AsyncReadExt;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let config = crate::config::load_config(
+            Some(std::path::Path::new("test.yaml")),
+            &format!("proxies:\n  - {{name: profile, type: https, server: 127.0.0.1, port: {port}, sni: example.test, client-fingerprint: ' Chrome ', alpn: [h2, http/1.1]}}"),
+        )
+        .unwrap();
+        let manager = OutboundManager::new(
+            config.proxies,
+            &HashMap::new(),
+            vec![],
+            Arc::new(DnsResolver::new(&crate::config::DnsConfig::default())),
+            vec![],
+        );
+        let target = Target::new("target.test", 443).unwrap();
+        let capture = async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut record = [0; 5];
+            socket.read_exact(&mut record).await.unwrap();
+            assert_eq!(record[0], 22);
+            let mut hello = vec![0; u16::from_be_bytes([record[3], record[4]]) as usize];
+            socket.read_exact(&mut hello).await.unwrap();
+            assert_eq!(hello[0], 1);
+            hello
+        };
+        let (result, hello) = timeout(Duration::from_secs(5), async {
+            tokio::join!(manager.connect("profile", &target), capture)
+        })
+        .await
+        .unwrap();
+        assert!(result.is_err(), "capture server never completes TLS");
+        let cipher_offset = 41 + usize::from(hello[38]);
+        let first = &hello[cipher_offset..cipher_offset + 2];
+        assert!(first[0] == first[1] && first[0] & 0x0f == 0x0a, "first cipher: {first:02x?}");
+        let cipher_len = u16::from_be_bytes(hello[cipher_offset - 2..cipher_offset].try_into().unwrap());
+        let compression_offset = cipher_offset + usize::from(cipher_len);
+        let mut extensions = &hello[compression_offset + 3 + usize::from(hello[compression_offset])..];
+        let alpn = loop {
+            assert!(extensions.len() >= 4, "no ALPN extension");
+            let kind = u16::from_be_bytes(extensions[..2].try_into().unwrap());
+            let len = usize::from(u16::from_be_bytes(extensions[2..4].try_into().unwrap()));
+            if kind == 16 {
+                break &extensions[4..4 + len];
+            }
+            extensions = &extensions[4 + len..];
+        };
+        assert_eq!(alpn, b"\x00\x09\x08http/1.1");
+        assert!(manager.warnings.is_empty(), "{:?}", manager.warnings);
+    }
+
+    #[test]
+    fn client_fingerprint_warnings_distinguish_tls_and_reality() {
+        let config = crate::config::load_config(
+            Some(std::path::Path::new("test.yaml")),
+            r#"
+proxies:
+  - {name: ordinary, type: vless, server: example.invalid, port: 443, tls: true, client-fingerprint: firefox}
+  - {name: plaintext, type: http, server: example.invalid, port: 80, client-fingerprint: chrome}
+  - {name: ordinary-default, type: https, server: example.invalid, port: 443}
+  - {name: invalid-reality, type: vless, server: example.invalid, port: 443, reality-opts: {public-key: dummy}, client-fingerprint: firefox}
+  - {name: anytls-reality, type: anytls, server: example.invalid, port: 443, reality-opts: {public-key: dummy}, client-fingerprint: ' Chrome102 '}
+  - name: reality-provider
+    type: vless
+    server: example.invalid
+    port: 443
+    reality-opts: {public-key: dummy}
+    client-fingerprint: chrome
+"#,
+        )
+        .unwrap();
+        let mut proxies = config.proxies;
+        let provider = HashMap::from([("example".to_owned(), vec![proxies.pop().unwrap()])]);
+        let manager = OutboundManager::new(
+            proxies,
+            &provider,
+            vec![],
+            Arc::new(DnsResolver::new(&crate::config::DnsConfig::default())),
+            vec![],
+        );
+        assert_eq!(manager.warnings.len(), 3, "{:?}", manager.warnings);
+        assert!(manager.warnings.iter().any(|w| w.contains("`ordinary`")
+            && w.contains("`firefox`") && w.contains("rustls") && w.contains("remove")));
+        assert!(manager.warnings.iter().any(|w| w.contains("`plaintext`")
+            && w.contains("not enabled")));
+        assert!(manager.warnings.iter().any(|w| w.contains("`invalid-reality`")
+            && w.contains("`firefox`") && w.contains("unsupported REALITY")));
+        assert!(!manager.warnings.iter().any(|w| w.contains("`reality-provider`")
+            || w.contains("`anytls-reality`")));
+    }
+
     #[tokio::test]
     async fn vless_does_not_silently_drop_configured_flow() {
         let config = crate::config::load_config(
@@ -937,6 +1196,49 @@ proxies:
             result.is_ok(),
             "valid split status line rejected: {result:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn fallback_probes_overlap_but_prefer_the_first_healthy_member() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let config = crate::config::load_config(
+            Some(std::path::Path::new("test.yaml")),
+            &format!(
+                "proxy-groups:\n  - {{name: first, type: select, proxies: [DIRECT]}}\n  - {{name: second, type: select, proxies: [DIRECT]}}\n  - {{name: auto, type: fallback, proxies: [REJECT, first, second], url: 'http://{addr}/'}}\n"
+            ),
+        )
+        .unwrap();
+        let manager = OutboundManager::new(
+            config.proxies,
+            &HashMap::new(),
+            config.proxy_groups,
+            Arc::new(DnsResolver::new(&crate::config::DnsConfig::default())),
+            vec![],
+        );
+        let server = async {
+            let (mut first, _) = listener.accept().await.unwrap();
+            let (mut second, _) = listener.accept().await.unwrap();
+            let mut request = [0; 512];
+            assert!(second.read(&mut request).await.unwrap() > 0);
+            let response = b"HTTP/1.1 204 No Content\r\n\r\n";
+            second.write_all(response).await.unwrap();
+            // Wait for this probe to finish before responding to the first.
+            let mut remaining = Vec::new();
+            second.read_to_end(&mut remaining).await.unwrap();
+            assert!(first.read(&mut request).await.unwrap() > 0);
+            first.write_all(response).await.unwrap();
+        };
+        let OutboundEntry::Group(group) = &manager.entries["auto"] else {
+            panic!("expected fallback group");
+        };
+        let slots = Semaphore::new(AUTO_PROBE_CONCURRENCY);
+        timeout(Duration::from_secs(2), async {
+            tokio::join!(manager.refresh_auto_group(group, &slots), server);
+        })
+        .await
+        .expect("both probes should be in flight before either gets a response");
+        assert_eq!(manager.snapshot_proxy("auto").unwrap()["now"], "first");
     }
 
     #[test]

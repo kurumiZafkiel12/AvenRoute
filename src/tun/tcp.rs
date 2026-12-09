@@ -1,15 +1,16 @@
 use std::collections::HashMap;
-use std::net::{Ipv4Addr, SocketAddrV4};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
 use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
 use smoltcp::socket::tcp::{Socket, SocketBuffer, State};
 use smoltcp::time::{Duration, Instant};
-use smoltcp::wire::{HardwareAddress, IpCidr, IpProtocol, Ipv4Cidr, Ipv4Packet, TcpPacket};
+use smoltcp::wire::{HardwareAddress, IpProtocol, Ipv4Cidr, Ipv6Cidr, TcpPacket};
 use tokio::io::{AsyncRead, AsyncWrite, DuplexStream, ReadBuf, duplex};
 use tokio::task::AbortHandle;
 
+use super::packet::IpPacket;
 use crate::ip_device::IpDevice;
 
 const SOCKET_BUFFER: usize = 16 * 1024;
@@ -17,8 +18,8 @@ const MAX_FLOWS: usize = 256;
 
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]
 struct FlowKey {
-    source: SocketAddrV4,
-    destination: SocketAddrV4,
+    source: SocketAddr,
+    destination: SocketAddr,
 }
 
 struct Flow {
@@ -45,18 +46,18 @@ pub(super) struct TcpLayer {
 }
 
 impl TcpLayer {
-    pub(super) fn new(address: Ipv4Addr, mtu: usize) -> Self {
+    pub(super) fn new(address: Ipv4Addr, address_v6: Ipv6Addr, mtu: usize) -> Self {
         let mut device = IpDevice::new(mtu);
         let mut config = Config::new(HardwareAddress::Ip);
         config.random_seed = rand::random();
         let mut iface = Interface::new(config, &mut device, Instant::now());
         iface.update_ip_addrs(|addresses| {
-            addresses
-                .push(IpCidr::Ipv4(Ipv4Cidr::new(address, 32)))
-                .unwrap();
+            addresses.push(Ipv4Cidr::new(address, 32).into()).unwrap();
+            addresses.push(Ipv6Cidr::new(address_v6, 128).into()).unwrap();
         });
         iface.set_any_ip(true);
         iface.routes_mut().add_default_ipv4_route(address).unwrap();
+        iface.routes_mut().add_default_ipv6_route(address_v6).unwrap();
         Self {
             iface,
             device,
@@ -66,26 +67,21 @@ impl TcpLayer {
     }
 
     pub(super) fn ingest(&mut self, packet: Vec<u8>) {
-        let Ok(ip) = Ipv4Packet::new_checked(packet.as_slice()) else {
+        let Some(ip) = IpPacket::parse(&packet) else {
             return;
         };
-        if ip.version() != 4
-            || ip.header_len() < 20
-            || ip.next_header() != IpProtocol::Tcp
-            || ip.more_frags()
-            || ip.frag_offset() != 0
-        {
+        if ip.protocol != IpProtocol::Tcp {
             return;
         }
-        let Ok(tcp) = TcpPacket::new_checked(ip.payload()) else {
+        let Ok(tcp) = TcpPacket::new_checked(&packet[ip.payload]) else {
             return;
         };
         if tcp.src_port() == 0 || tcp.dst_port() == 0 {
             return;
         }
         let key = FlowKey {
-            source: SocketAddrV4::new(ip.src_addr(), tcp.src_port()),
-            destination: SocketAddrV4::new(ip.dst_addr(), tcp.dst_port()),
+            source: SocketAddr::new(ip.source, tcp.src_port()),
+            destination: SocketAddr::new(ip.destination, tcp.dst_port()),
         };
         let mut new_flow = None;
         if !self.flows.contains_key(&key) && tcp.syn() && !tcp.ack() && !tcp.rst() {
@@ -125,7 +121,7 @@ impl TcpLayer {
     pub(super) fn drive(
         &mut self,
         cx: &mut Context<'_>,
-        mut connected: impl FnMut(SocketAddrV4, DuplexStream) -> AbortHandle,
+        mut connected: impl FnMut(SocketAddr, DuplexStream) -> AbortHandle,
         mut transmit: impl FnMut(Vec<u8>),
     ) {
         self.iface
@@ -209,7 +205,9 @@ impl Flow {
 #[cfg(test)]
 mod tests {
     use std::future::poll_fn;
+    use std::net::{IpAddr, SocketAddrV4};
 
+    use crate::tun::TUN_IPV6;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::time::{sleep, timeout};
 
@@ -220,7 +218,21 @@ mod tests {
         let addr = Ipv4Addr::new(198, 18, 0, 1);
         let host = Ipv4Addr::new(198, 18, 0, 2);
         let destination = SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 10), 443);
-        let mut layer = TcpLayer::new(addr, 1500);
+        assert_relay(addr, host.into(), destination.into()).await;
+    }
+
+    #[tokio::test]
+    async fn relays_ipv6_tcp_with_backpressure_and_half_close() {
+        assert_relay(
+            Ipv4Addr::new(198, 18, 0, 1),
+            "fd00:a7e0:726f::2".parse().unwrap(),
+            "[2001:db8::10]:443".parse().unwrap(),
+        )
+        .await;
+    }
+
+    async fn assert_relay(addr: Ipv4Addr, host: IpAddr, destination: SocketAddr) {
+        let mut layer = TcpLayer::new(addr, TUN_IPV6, 1500);
         let mut device = IpDevice::new(1500);
         let mut iface = Interface::new(
             Config::new(HardwareAddress::Ip),
@@ -228,9 +240,18 @@ mod tests {
             Instant::now(),
         );
         iface.update_ip_addrs(|addrs| {
-            addrs.push(Ipv4Cidr::new(host, 32).into()).unwrap();
+            addrs
+                .push(match host {
+                    IpAddr::V4(host) => Ipv4Cidr::new(host, 32).into(),
+                    IpAddr::V6(host) => Ipv6Cidr::new(host, 128).into(),
+                })
+                .unwrap();
         });
         iface.routes_mut().add_default_ipv4_route(addr).unwrap();
+        iface
+            .routes_mut()
+            .add_default_ipv6_route(TUN_IPV6)
+            .unwrap();
         let mut sockets = SocketSet::new(Vec::new());
         let mut client = Socket::new(
             SocketBuffer::new(vec![0; 4096]),

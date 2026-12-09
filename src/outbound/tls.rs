@@ -108,6 +108,42 @@ pub fn build_rustls_client_config(skip_cert_verify: bool, alpn: &[String]) -> Cl
     config
 }
 
+#[cfg(feature = "chrome-tls")]
+mod chrome;
+
+pub(super) fn is_chrome_profile(profile: &str) -> bool {
+    profile.trim().eq_ignore_ascii_case("chrome")
+}
+
+pub(super) fn chrome_profile_enabled(profile: &str) -> bool {
+    cfg!(feature = "chrome-tls") && is_chrome_profile(profile)
+}
+
+pub(super) async fn wrap_profiled_tls(
+    stream: BoxStream,
+    sni: &str,
+    skip_cert_verify: bool,
+    alpn: &[String],
+    profile: Option<&str>,
+    http1: bool,
+) -> io::Result<BoxStream> {
+    if profile.is_some_and(chrome_profile_enabled) {
+        #[cfg(feature = "chrome-tls")]
+        {
+            ServerName::try_from(sni).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidInput, format!("invalid SNI: {sni}"))
+            })?;
+            if http1 && alpn.is_empty() {
+                return chrome::wrap(stream, sni, skip_cert_verify, &["http/1.1".to_owned()]).await;
+            }
+            return chrome::wrap(stream, sni, skip_cert_verify, alpn).await;
+        }
+    }
+    #[cfg(not(feature = "chrome-tls"))]
+    let _ = http1;
+    wrap_tls(stream, sni, skip_cert_verify, alpn).await
+}
+
 pub async fn wrap_tls(
     stream: BoxStream,
     sni: &str,

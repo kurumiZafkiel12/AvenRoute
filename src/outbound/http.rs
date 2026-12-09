@@ -5,7 +5,7 @@ use base64::engine::general_purpose::STANDARD;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::dns::DnsResolver;
-use crate::outbound::tls::{BoxStream, connect_tcp, wrap_tls};
+use crate::outbound::tls::{BoxStream, connect_tcp, wrap_profiled_tls};
 use crate::route::Target;
 
 pub async fn connect_http(
@@ -16,6 +16,7 @@ pub async fn connect_http(
     use_tls: bool,
     sni: Option<&str>,
     skip_cert_verify: bool,
+    client_fingerprint: Option<&str>,
     target: &Target,
     dns: &DnsResolver,
 ) -> io::Result<BoxStream> {
@@ -24,7 +25,11 @@ pub async fn connect_http(
 
     if use_tls {
         let server_name = sni.unwrap_or(server);
-        stream = wrap_tls(stream, server_name, skip_cert_verify, &[]).await?;
+        // CONNECT below is HTTP/1.1; the Chrome profile must not offer h2.
+        stream = wrap_profiled_tls(
+            stream, server_name, skip_cert_verify, &[], client_fingerprint, true,
+        )
+        .await?;
     }
 
     let authority = target.authority();

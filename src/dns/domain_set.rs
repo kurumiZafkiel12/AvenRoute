@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::io::{self, Read};
+use std::io;
 use std::path::Path;
 
 use prost::Message;
@@ -8,7 +8,7 @@ use regex::Regex;
 use crate::config::RawRule;
 use crate::route::normalize_domain;
 
-const MAX_DATABASE_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_DATABASE_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Default)]
 pub(super) struct DomainSet {
@@ -118,16 +118,7 @@ pub(super) struct GeoSite(HashMap<String, Vec<Domain>>);
 
 impl GeoSite {
     pub(super) fn load(path: &Path) -> io::Result<Self> {
-        let mut data = Vec::new();
-        std::fs::File::open(path)?
-            .take(MAX_DATABASE_BYTES + 1)
-            .read_to_end(&mut data)?;
-        if data.len() as u64 > MAX_DATABASE_BYTES {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "geosite database exceeds 32 MiB",
-            ));
-        }
+        let data = crate::provider::read_bounded_file(path, MAX_DATABASE_BYTES)?;
         let database = Database::decode(data.as_slice()).map_err(io::Error::other)?;
         let groups = database
             .groups

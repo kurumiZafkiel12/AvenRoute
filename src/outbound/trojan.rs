@@ -4,7 +4,7 @@ use sha2::{Digest, Sha224};
 use tokio::io::AsyncWriteExt;
 
 use crate::outbound::socks5::encode_socks_addr;
-use crate::outbound::tls::{BoxStream, wrap_tls};
+use crate::outbound::tls::{BoxStream, wrap_profiled_tls};
 use crate::route::Target;
 
 use super::transport::Transport;
@@ -15,13 +15,22 @@ pub(super) async fn connect_trojan_over(
     password: &str,
     sni: Option<&str>,
     skip_cert_verify: bool,
+    client_fingerprint: Option<&str>,
     alpn: &[String],
     transport: Transport<'_>,
     target: &Target,
 ) -> io::Result<BoxStream> {
     let server_name = sni.unwrap_or(server);
     let effective_alpn = transport.alpn(alpn)?;
-    let mut stream: BoxStream = wrap_tls(base, server_name, skip_cert_verify, &effective_alpn).await?;
+    let mut stream = wrap_profiled_tls(
+        base,
+        server_name,
+        skip_cert_verify,
+        &effective_alpn,
+        client_fingerprint,
+        matches!(transport, Transport::WebSocket(_)),
+    )
+    .await?;
 
     stream = transport.wrap(stream, server_name).await?;
     let hash_hex = sha224_hex(password);

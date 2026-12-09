@@ -6,9 +6,9 @@ use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use uuid::Uuid;
 
-use crate::config::RealityOpts;
+use crate::config::{ProxyConfig, RealityOpts};
 use crate::outbound::reality::{connect_reality, connect_reality_stream};
-use crate::outbound::tls::{BoxStream, wrap_tls};
+use crate::outbound::tls::{BoxStream, wrap_profiled_tls};
 use crate::outbound::vision::{FLOW, VisionStream};
 use crate::route::Target;
 
@@ -131,11 +131,11 @@ pub(super) async fn connect_vless_over(
     use_tls: bool,
     sni: Option<&str>,
     skip_cert_verify: bool,
+    client_fingerprint: Option<&str>,
     alpn: &[String],
     transport: Transport<'_>,
     reality_opts: Option<&RealityOpts>,
     vision: bool,
-    fingerprint: Option<&str>,
     target: &Target,
 ) -> io::Result<BoxStream> {
     let uuid = Uuid::parse_str(uuid_str.trim()).map_err(|e| {
@@ -148,27 +148,18 @@ pub(super) async fn connect_vless_over(
     let server_name = sni.unwrap_or(server);
     let effective_alpn = transport.alpn(alpn)?;
 
-    let req = encode_request(uuid, target, vision)?;
+    let req = encode_request(uuid, Some(target), vision)?;
     if vision {
-        let ropts = reality_opts.ok_or_else(|| io::Error::other("Vision requires REALITY"))?;
-        let pubkey = ropts
-            .public_key
-            .as_deref()
-            .ok_or_else(|| io::Error::other("Vision requires a REALITY public key"))?;
-        let reality = connect_reality_stream(
+        return connect_vision(
             stream,
             server_name,
-            pubkey,
-            ropts.short_id.as_deref(),
+            reality_opts,
             &effective_alpn,
-            fingerprint,
-        )
-        .await?;
-        return Ok(Box::new(VisionStream::new(
-            VlessStream::new(reality),
-            *uuid.as_bytes(),
+            client_fingerprint,
+            uuid,
             req,
-        )));
+        )
+        .await;
     }
     if let Some(ropts) = reality_opts
         && let Some(pubkey) = ropts.public_key.as_deref()
@@ -179,11 +170,19 @@ pub(super) async fn connect_vless_over(
             pubkey,
             ropts.short_id.as_deref(),
             &effective_alpn,
-            fingerprint,
+            client_fingerprint,
         )
         .await?;
     } else if use_tls {
-        stream = wrap_tls(stream, server_name, skip_cert_verify, &effective_alpn).await?;
+        stream = wrap_profiled_tls(
+            stream,
+            server_name,
+            skip_cert_verify,
+            &effective_alpn,
+            client_fingerprint,
+            matches!(transport, Transport::WebSocket(_)),
+        )
+        .await?;
     }
 
     stream = transport.wrap(stream, server_name).await?;
@@ -192,7 +191,54 @@ pub(super) async fn connect_vless_over(
     Ok(Box::new(VlessStream::new(stream)))
 }
 
-fn encode_request(uuid: Uuid, target: &Target, vision: bool) -> io::Result<Vec<u8>> {
+pub(super) async fn connect_vision_mux(
+    stream: BoxStream,
+    cfg: &ProxyConfig,
+    uuid: Uuid,
+) -> io::Result<BoxStream> {
+    connect_vision(
+        stream,
+        cfg.sni.as_deref().unwrap_or(&cfg.server),
+        cfg.reality_opts.as_ref(),
+        &cfg.alpn,
+        cfg.client_fingerprint.as_deref(),
+        uuid,
+        encode_request(uuid, None, true)?,
+    )
+    .await
+}
+
+async fn connect_vision(
+    stream: BoxStream,
+    server_name: &str,
+    reality_opts: Option<&RealityOpts>,
+    alpn: &[String],
+    client_fingerprint: Option<&str>,
+    uuid: Uuid,
+    request: Vec<u8>,
+) -> io::Result<BoxStream> {
+    let ropts = reality_opts.ok_or_else(|| io::Error::other("Vision requires REALITY"))?;
+    let pubkey = ropts
+        .public_key
+        .as_deref()
+        .ok_or_else(|| io::Error::other("Vision requires a REALITY public key"))?;
+    let reality = connect_reality_stream(
+        stream,
+        server_name,
+        pubkey,
+        ropts.short_id.as_deref(),
+        alpn,
+        client_fingerprint,
+    )
+    .await?;
+    Ok(Box::new(VisionStream::new(
+        VlessStream::new(reality),
+        *uuid.as_bytes(),
+        request,
+    )))
+}
+
+fn encode_request(uuid: Uuid, tcp_target: Option<&Target>, vision: bool) -> io::Result<Vec<u8>> {
     let mut req = Vec::with_capacity(64);
     req.push(0x00); // Version 0
     req.extend_from_slice(uuid.as_bytes());
@@ -202,7 +248,16 @@ fn encode_request(uuid: Uuid, target: &Target, vision: bool) -> io::Result<Vec<u
     } else {
         req.push(0x00);
     }
-    req.push(0x01); // Command = TCP
+    if let Some(target) = tcp_target {
+        req.push(0x01); // TCP
+        encode_target(&mut req, target)?;
+    } else {
+        req.push(0x03); // Mux has no address in the VLESS header.
+    }
+    Ok(req)
+}
+
+pub(super) fn encode_target(req: &mut Vec<u8>, target: &Target) -> io::Result<()> {
     req.extend_from_slice(&target.port().to_be_bytes());
     match target.ip() {
         Some(IpAddr::V4(v4)) => {
@@ -227,6 +282,5 @@ fn encode_request(uuid: Uuid, target: &Target, vision: bool) -> io::Result<Vec<u
             req.extend_from_slice(domain);
         }
     }
-
-    Ok(req)
+    Ok(())
 }

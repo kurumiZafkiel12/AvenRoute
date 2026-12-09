@@ -10,7 +10,7 @@ use md5::{Digest as Md5Digest, Md5};
 use rand::RngCore;
 use sha1::Sha1;
 use sha2::Sha224;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::UdpSocket;
 use tokio::time::timeout;
 use uuid::Uuid;
@@ -23,6 +23,7 @@ use crate::outbound::shadowsocks::SsCipher;
 use crate::outbound::socks5::encode_socks_addr;
 use crate::outbound::tls::{BoxStream, connect_tcp, wrap_tls};
 use crate::outbound::tuic::encode_tuic_addr;
+use crate::outbound::{vision, vless};
 use crate::route::Target;
 
 use super::{transport::Transport, vmess};
@@ -36,6 +37,8 @@ pub async fn exchange_udp_via_proxy(
     payload: &[u8],
     dns: &DnsResolver,
 ) -> io::Result<Vec<u8>> {
+    super::check_udp_enabled(cfg)?;
+    super::check_dialer_proxy(cfg, true)?;
     let ptype = cfg.proxy_type.trim().to_ascii_lowercase();
     match ptype.as_str() {
         "ss" | "shadowsocks" => {
@@ -69,16 +72,6 @@ pub async fn exchange_udp_via_proxy(
             exchange_trojan_udp(cfg, password, target, payload, dns).await
         }
         "vless" => {
-            if cfg
-                .flow
-                .as_deref()
-                .is_some_and(|flow| !flow.trim().is_empty())
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "VLESS flow is not supported on UDP",
-                ));
-            }
             let uuid = cfg.uuid.as_deref().ok_or_else(|| {
                 io::Error::new(io::ErrorKind::InvalidInput, "VLESS UDP missing uuid")
             })?;
@@ -478,6 +471,34 @@ async fn exchange_vless_udp(
         )
     })?;
     let transport = Transport::from_proxy(cfg)?;
+    match cfg.flow.as_deref().map(str::trim).unwrap_or_default() {
+        "" => {}
+        vision::FLOW
+            if matches!(transport, Transport::Tcp)
+                && cfg
+                    .reality_opts
+                    .as_ref()
+                    .and_then(|r| r.public_key.as_deref())
+                    .is_some() =>
+        {
+            let frame = encode_xudp_request(target, payload)?;
+            return timeout(UDP_PROXY_TIMEOUT, async {
+                let tcp = connect_tcp(&cfg.server, cfg.port, dns).await?;
+                let mut stream = vless::connect_vision_mux(Box::new(tcp), cfg, uuid).await?;
+                stream.write_all(&frame).await?;
+                stream.flush().await?;
+                read_xudp_reply(&mut stream).await
+            })
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "VLESS Vision UDP timeout"))?;
+        }
+        flow => {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!("unsupported VLESS UDP flow `{flow}` for this transport"),
+            ));
+        }
+    }
     let alpn = transport.alpn(&cfg.alpn)?;
     let tcp = connect_tcp(&cfg.server, cfg.port, dns).await?;
     let mut stream: BoxStream = Box::new(tcp);
@@ -533,6 +554,72 @@ async fn exchange_vless_udp(
     let mut out = vec![0u8; resp_len];
     stream.read_exact(&mut out).await?;
     Ok(out)
+}
+
+// Xray's Vision inbound rejects the VLESS UDP command. Carry one datagram
+// in an XUDP New frame on a fresh Mux connection (session ID zero).
+fn encode_xudp_request(target: &Target, payload: &[u8]) -> io::Result<Vec<u8>> {
+    let len = u16::try_from(payload.len()).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "XUDP payload exceeds 65535 bytes",
+        )
+    })?;
+    let mut frame = vec![0, 0, 0, 0, 1, 1, 2]; // length, session, New, Data, UDP
+    vless::encode_target(&mut frame, target)?;
+    let metadata_len = (frame.len() - 2) as u16;
+    frame[..2].copy_from_slice(&metadata_len.to_be_bytes());
+    frame.extend_from_slice(&len.to_be_bytes());
+    frame.extend_from_slice(payload);
+    Ok(frame)
+}
+
+async fn read_xudp_reply(stream: &mut (impl AsyncRead + Unpin)) -> io::Result<Vec<u8>> {
+    let mut metadata = [0; 512]; // Xray's Mux metadata limit.
+    loop {
+        let len = usize::from(stream.read_u16().await?);
+        if !(4..=metadata.len()).contains(&len) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid XUDP metadata length",
+            ));
+        }
+        stream.read_exact(&mut metadata[..len]).await?;
+        let [id_hi, id_lo, status, options] = metadata[..4].try_into().unwrap();
+        if [id_hi, id_lo] != [0, 0] || options & !0x03 != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid XUDP reply metadata",
+            ));
+        }
+        if options & 0x02 != 0 {
+            return Err(io::Error::other("XUDP peer reported a session error"));
+        }
+        match status {
+            2 | 4 => {} // Keep or KeepAlive
+            3 => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "XUDP session ended before a reply",
+                ));
+            }
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid XUDP reply status",
+                ));
+            }
+        }
+        // The metadata may include a source address; this API returns only the payload.
+        if options & 0x01 != 0 {
+            let len = usize::from(stream.read_u16().await?);
+            let mut payload = vec![0; len];
+            stream.read_exact(&mut payload).await?;
+            if status == 2 {
+                return Ok(payload);
+            }
+        }
+    }
 }
 
 // --- Hysteria2 UDP Datagram ---
@@ -729,6 +816,33 @@ async fn exchange_tuic_udp(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn vision_proxy(port: u16, public_key: &str) -> ProxyConfig {
+        serde_yaml::from_str(&format!(
+            "name: vision\ntype: vless\nserver: 127.0.0.1\nport: {port}\n\
+             uuid: 00000000-0000-4000-8000-000000000001\nflow: xtls-rprx-vision\n\
+             network: tcp\nsni: localhost\nreality-opts:\n  public-key: {public_key}\n\
+             \x20 short-id: abcd\n"
+        ))
+        .unwrap()
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a local Xray Vision REALITY inbound and UDP echo server"]
+    async fn vision_udp_xray_loopback() {
+        let proxy_port = std::env::var("XRAY_PORT").unwrap().parse().unwrap();
+        let echo_port = std::env::var("ECHO_PORT").unwrap().parse().unwrap();
+        let cfg = vision_proxy(proxy_port, &std::env::var("XRAY_PUBLIC_KEY").unwrap());
+        let dns = DnsResolver::new(&crate::config::DnsConfig::default());
+        for (host, size) in [("127.0.0.1", 64), ("localhost", 4500)] {
+            let target = Target::new(host, echo_port).unwrap();
+            let payload: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
+            let reply = exchange_udp_via_proxy(&cfg, &target, &payload, &dns)
+                .await
+                .unwrap();
+            assert_eq!(reply, payload);
+        }
+    }
 
     #[test]
     fn shadowsocks_aead_udp_roundtrip() {

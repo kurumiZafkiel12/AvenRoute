@@ -7,11 +7,15 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use ipnet::Ipv4Net;
-use tokio::net::{UdpSocket, lookup_host};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream, UdpSocket, lookup_host};
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
 use tokio::time::timeout;
 
 use crate::config::{DnsConfig, RawRule};
 use crate::outbound::tls::build_rustls_client_config;
+use crate::route::Router;
 
 mod domain_set;
 mod transport;
@@ -21,9 +25,13 @@ use transport::{DoqServer, SecureServer, query_doh, query_doq};
 const DNS_TIMEOUT: Duration = Duration::from_secs(4);
 const CACHE_TTL: Duration = Duration::from_secs(120);
 
+const FAKE_TTL: u32 = 60;
+const MAX_FAKE_OFFSET: u32 = 65_535;
+const MAX_PACKET: usize = u16::MAX as usize;
+
 enum Upstream {
     Udp(SocketAddr),
-    Doh(String),
+    Doh(reqwest::Url),
     Dot(SecureServer),
     Doq(Box<DoqServer>),
     System,
@@ -115,65 +123,32 @@ struct FakeIpPool {
     next_offset: u32,
     domain_to_ip: HashMap<String, Ipv4Addr>,
     ip_to_domain: HashMap<Ipv4Addr, String>,
-    filters: Vec<String>,
 }
 
 impl FakeIpPool {
-    fn new(range: Option<&str>, filters: Vec<String>) -> Self {
-        let network = range
-            .and_then(|s| s.parse::<Ipv4Net>().ok())
-            .unwrap_or_else(|| "198.18.0.1/16".parse().unwrap());
+    fn new(network: Ipv4Net) -> Self {
         Self {
             network,
             next_offset: 2,
             domain_to_ip: HashMap::new(),
             ip_to_domain: HashMap::new(),
-            filters,
         }
-    }
-
-    fn is_filtered(&self, domain: &str) -> bool {
-        let lower = domain.to_ascii_lowercase();
-        self.filters.iter().any(|pattern| {
-            let p = pattern.trim().to_ascii_lowercase();
-            if p == "*" {
-                return true;
-            }
-            if let Some(suffix) = p.strip_prefix("*.") {
-                return lower == suffix || lower.ends_with(&format!(".{suffix}"));
-            }
-            if let Some(suffix) = p.strip_prefix("+.") {
-                return lower == suffix || lower.ends_with(&format!(".{suffix}"));
-            }
-            lower == p
-        })
     }
 
     fn assign(&mut self, domain: &str) -> Option<Ipv4Addr> {
-        let key = domain.trim_end_matches('.').to_ascii_lowercase();
-        if self.is_filtered(&key) {
-            return None;
-        }
-        if let Some(&ip) = self.domain_to_ip.get(&key) {
+        if let Some(&ip) = self.domain_to_ip.get(domain) {
             return Some(ip);
         }
         let base = u32::from(self.network.network());
-        let host_bits = 32u32.saturating_sub(u32::from(self.network.prefix_len()));
-        let capacity = if host_bits >= 31 {
-            u32::MAX
-        } else {
-            (1u32 << host_bits).saturating_sub(2).max(1)
-        };
-        let ip = Ipv4Addr::from(base.wrapping_add(self.next_offset));
-        self.next_offset = if self.next_offset >= capacity {
-            2
-        } else {
-            self.next_offset + 1
-        };
-        if let Some(old_domain) = self.ip_to_domain.insert(ip, key.clone()) {
-            self.domain_to_ip.remove(&old_domain);
+        let last = u32::from(self.network.broadcast()) - base - 1;
+        // Never reassign an address: a client might still dial a cached Fake-IP.
+        if self.next_offset > last.min(MAX_FAKE_OFFSET) {
+            return None;
         }
-        self.domain_to_ip.insert(key, ip);
+        let ip = Ipv4Addr::from(base + self.next_offset);
+        self.next_offset += 1;
+        self.ip_to_domain.insert(ip, domain.to_owned());
+        self.domain_to_ip.insert(domain.to_owned(), ip);
         Some(ip)
     }
 
@@ -187,16 +162,97 @@ impl FakeIpPool {
 
 pub struct DnsResolver {
     enabled: bool,
-    fake_ip_enabled: bool,
+    listen: Option<SocketAddr>,
+    system_resolver_fallback: bool,
     upstreams: Vec<Upstream>,
     policies: Vec<DnsPolicy>,
     bootstrap_servers: Vec<SocketAddr>,
     encrypted_required: bool,
     pub warnings: Vec<String>,
     cache: RwLock<HashMap<String, CacheEntry>>,
-    fake_ip: RwLock<FakeIpPool>,
+    fake_range: Option<Ipv4Net>,
+    fake_ip: Option<Arc<RwLock<FakeIpPool>>>,
+    fake_filters: Vec<String>,
     http_client: Option<reqwest::Client>,
     tls_config: Arc<rustls::ClientConfig>,
+}
+
+fn invalid_input(message: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message.into())
+}
+
+fn listener_addr(config: &DnsConfig) -> io::Result<Option<SocketAddr>> {
+    let Some(value) = config.listen.as_deref().filter(|_| config.enable) else {
+        return Ok(None);
+    };
+    let addr: SocketAddr = value
+        .trim()
+        .parse()
+        .map_err(|_| invalid_input("dns.listen must be an IP and port"))?;
+    if !addr.ip().to_canonical().is_loopback() {
+        return Err(invalid_input(
+            "dns.listen must bind to loopback (the DNS listener is unauthenticated)",
+        ));
+    }
+    Ok(Some(addr))
+}
+
+fn fake_range(config: &DnsConfig) -> io::Result<Option<Ipv4Net>> {
+    if !config.enable
+        || !config
+            .enhanced_mode
+            .as_deref()
+            .is_some_and(|mode| mode.eq_ignore_ascii_case("fake-ip"))
+    {
+        return Ok(None);
+    }
+    let net: Ipv4Net = config
+        .fake_ip_range
+        .as_deref()
+        .unwrap_or("198.18.0.0/16")
+        .parse()
+        .map_err(|_| invalid_input("dns.fake-ip-range must be an IPv4 CIDR"))?;
+    if net.prefix_len() > 30 {
+        return Err(invalid_input(
+            "dns.fake-ip-range must have an IPv4 prefix of /30 or shorter",
+        ));
+    }
+    let reserved: Ipv4Net = "198.18.0.0/15".parse().unwrap();
+    if !reserved.contains(&net.network()) || !reserved.contains(&net.broadcast()) {
+        return Err(invalid_input(
+            "dns.fake-ip-range must be within the reserved 198.18.0.0/15 block",
+        ));
+    }
+    Ok(Some(net.trunc()))
+}
+
+pub fn validate_config(config: &DnsConfig) -> io::Result<()> {
+    let listen = listener_addr(config)?;
+    fake_range(config)?;
+    if let Some(listen) = listen.filter(|addr| addr.port() != 0)
+        && config
+            .nameserver
+            .iter()
+            .chain(&config.fallback)
+            .chain(&config.default_nameserver)
+            .chain(
+                config
+                    .nameserver_policy
+                    .values()
+                    .flat_map(|servers| servers.as_slice()),
+            )
+            .filter_map(|s| parse_upstream(s))
+            .any(|server| match server {
+                Upstream::Udp(addr) => {
+                    addr.port() == listen.port()
+                        && addr.ip().to_canonical() == listen.ip().to_canonical()
+                }
+                _ => false,
+            })
+    {
+        return Err(invalid_input("dns.listen cannot also be a DNS upstream"));
+    }
+    Ok(())
 }
 
 impl DnsResolver {
@@ -283,15 +339,7 @@ impl DnsResolver {
             }
         }
         policies.sort_by_key(|policy| std::cmp::Reverse(policy.matcher.priority()));
-        let fake_ip_enabled = config.enable
-            && config
-                .enhanced_mode
-                .as_deref()
-                .is_some_and(|m| m.eq_ignore_ascii_case("fake-ip"));
-        let fake_ip = FakeIpPool::new(
-            config.fake_ip_range.as_deref(),
-            config.fake_ip_filter.clone(),
-        );
+        let fake_range = fake_range(config).expect("validated dns configuration");
         let http_client = reqwest::Client::builder()
             .timeout(DNS_TIMEOUT)
             .https_only(true)
@@ -302,32 +350,150 @@ impl DnsResolver {
 
         Self {
             enabled: config.enable,
-            fake_ip_enabled,
+            listen: listener_addr(config).expect("validated dns configuration"),
+            system_resolver_fallback: config.system_resolver_fallback.unwrap_or(true),
             upstreams,
             policies,
             bootstrap_servers,
             encrypted_required,
             warnings,
             cache: RwLock::new(HashMap::new()),
-            fake_ip: RwLock::new(fake_ip),
+            fake_range,
+            fake_ip: fake_range.map(|net| Arc::new(RwLock::new(FakeIpPool::new(net)))),
+            fake_filters: config
+                .fake_ip_filter
+                .iter()
+                .map(|s| s.trim().trim_end_matches('.').to_ascii_lowercase())
+                .collect(),
             http_client,
             tls_config: Arc::new(build_rustls_client_config(false, &[])),
         }
     }
 
-    pub fn lookup_fake_ip(&self, ip: IpAddr) -> Option<String> {
-        if !self.fake_ip_enabled {
-            return None;
-        }
-        self.fake_ip.read().ok()?.lookup(ip)
+    pub fn reconfigure(
+        &self,
+        config: &DnsConfig,
+        rule_sets: &HashMap<String, Vec<RawRule>>,
+        base: Option<&Path>,
+    ) -> io::Result<Self> {
+        self.validate_reload(config)?;
+        let mut next = Self::with_domain_sets(config, rule_sets, base);
+        next.fake_ip.clone_from(&self.fake_ip);
+        Ok(next)
     }
 
-    #[allow(dead_code)]
-    pub fn assign_fake_ip(&self, domain: &str) -> Option<Ipv4Addr> {
-        if !self.fake_ip_enabled {
-            return None;
+    pub(crate) fn validate_reload(&self, config: &DnsConfig) -> io::Result<()> {
+        validate_config(config)?;
+        if self.listen != listener_addr(config)? {
+            return Err(invalid_input(
+                "changing the bound DNS listener requires a restart",
+            ));
         }
-        self.fake_ip.write().ok()?.assign(domain)
+        // A resolver without a socket listener can still answer TUN DNS queries.
+        // Old router snapshots may issue mappings even after a reload starts.
+        if self.fake_range != fake_range(config)? {
+            return Err(invalid_input(
+                "changing active Fake-IP mode or range requires a restart",
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn lookup_fake_ip(&self, ip: IpAddr) -> Option<String> {
+        self.fake_ip
+            .as_ref()?
+            .read()
+            .ok()?
+            .lookup(ip.to_canonical())
+    }
+
+    fn is_filtered(&self, name: &str) -> bool {
+        self.fake_filters.iter().any(|pattern| {
+            if let Some(suffix) = pattern
+                .strip_prefix("*.")
+                .or_else(|| pattern.strip_prefix("+."))
+            {
+                name == suffix || name.strip_suffix(suffix).is_some_and(|p| p.ends_with('.'))
+            } else {
+                pattern == "*" || pattern == name
+            }
+        })
+    }
+
+    // A matched policy owns the query, even if none of its upstreams is usable.
+    fn servers_for(&self, name: &str) -> (&[Upstream], bool) {
+        if !self.enabled {
+            return (&[], self.system_resolver_fallback);
+        }
+        if let Some(policy) = self
+            .policies
+            .iter()
+            .find(|policy| policy.matcher.matches(name))
+        {
+            return (&policy.upstreams, false);
+        }
+        (
+            &self.upstreams,
+            self.system_resolver_fallback && !self.encrypted_required,
+        )
+    }
+
+    async fn exchange(&self, upstream: &Upstream, packet: &[u8]) -> io::Result<Vec<u8>> {
+        let mut wire_query = packet.to_vec();
+        let mut response = match upstream {
+            Upstream::Udp(addr) => timed(exchange_udp(*addr, packet)).await?,
+            Upstream::Doh(url) => {
+                // No proxies or redirects can trigger additional hostname resolution.
+                if !self.system_resolver_fallback
+                    && url.host_str().is_some_and(|host| {
+                        host.trim_matches(['[', ']']).parse::<IpAddr>().is_err()
+                    })
+                {
+                    return Err(invalid_input(
+                        "hostname DoH requires system DNS bootstrap; use an IP-literal HTTPS endpoint",
+                    ));
+                }
+                let client = self
+                    .http_client
+                    .as_ref()
+                    .ok_or_else(|| io::Error::other("DoH client initialization failed"))?;
+                timed(query_doh(client, url.as_str(), packet)).await?
+            }
+            Upstream::Dot(server) => {
+                let addresses = timed(server.addresses(self)).await?;
+                timed(server.query_dot(self, &addresses, packet)).await?
+            }
+            Upstream::Doq(server) => {
+                wire_query[..2].fill(0);
+                let connection = timed(server.connection(self)).await?;
+                timed(query_doq(&connection, &wire_query)).await?
+            }
+            Upstream::System => {
+                let q =
+                    parse_question(packet).ok_or_else(|| invalid_input("invalid DNS question"))?;
+                if q.name.is_empty() || !matches!(q.kind, 1 | 28) {
+                    return Err(invalid_input(
+                        "system DNS supports only A and AAAA questions",
+                    ));
+                }
+                let addrs = self.lookup_system(&format!("{}.", q.name)).await?;
+                let mut ips = Vec::new();
+                for ip in addrs.into_iter().map(|addr| addr.ip().to_canonical()) {
+                    if ip.is_ipv4() == (q.kind == 1) && !ips.contains(&ip) && ips.len() < 16 {
+                        ips.push(ip);
+                    }
+                }
+                return Ok(local_reply(packet, Some(&q), 0, &ips));
+            }
+        };
+        if !response_matches(&wire_query, &response) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "mismatched DNS upstream response",
+            ));
+        }
+        response[..2].copy_from_slice(&packet[..2]);
+        Ok(response)
     }
 
     pub async fn resolve(&self, host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
@@ -347,107 +513,110 @@ impl DnsResolver {
                 .collect());
         }
 
-        if self.enabled {
-            let policy = self
-                .policies
-                .iter()
-                .find(|policy| policy.matcher.matches(&key));
-            let servers = policy.map_or(self.upstreams.as_slice(), |policy| {
-                policy.upstreams.as_ref()
-            });
-            let mut last_error =
-                io::Error::new(io::ErrorKind::NotFound, "DNS server returned no addresses");
-            for upstream in servers {
-                match self.query_upstream(upstream, &key).await {
-                    Ok(ips) if !ips.is_empty() => {
-                        if let Ok(mut cache) = self.cache.write() {
-                            cache.insert(
-                                key.clone(),
-                                CacheEntry {
-                                    ips: ips.clone(),
-                                    expires_at: Instant::now() + CACHE_TTL,
-                                },
-                            );
-                        }
-                        return Ok(ips
-                            .into_iter()
-                            .map(|ip| SocketAddr::new(ip, port))
-                            .collect());
-                    }
-                    Ok(_) => {}
-                    Err(error) => last_error = error,
+        let (servers, allow_fallback) = self.servers_for(&key);
+        let mut ips = Vec::new();
+        let mut last_error = io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("DNS returned no addresses for {host}"),
+        );
+        for upstream in servers {
+            let result = if matches!(upstream, Upstream::System) {
+                self.lookup_system(host)
+                    .await
+                    .map(|addrs| addrs.into_iter().map(|addr| addr.ip()).collect())
+            } else {
+                let a = build_dns_query(&key, 1)?;
+                let aaaa = build_dns_query(&key, 28)?;
+                self.query_pair(upstream, &a, &aaaa).await
+            };
+            match result {
+                Ok(found) if !found.is_empty() => {
+                    ips = found;
+                    break;
                 }
-            }
-            if policy.is_some() || self.encrypted_required {
-                return Err(last_error);
+                Ok(_) => {}
+                Err(error) => last_error = error,
             }
         }
-
-        // Fallback to system resolver
-        let addrs: Vec<SocketAddr> = lookup_host((host, port)).await?.collect();
-        if !addrs.is_empty()
-            && let Ok(mut cache) = self.cache.write()
-        {
+        if ips.is_empty() && allow_fallback {
+            ips.extend(
+                self.lookup_system(host)
+                    .await?
+                    .into_iter()
+                    .map(|addr| addr.ip()),
+            );
+        }
+        if ips.is_empty() {
+            return Err(last_error);
+        }
+        for ip in &mut ips {
+            *ip = ip.to_canonical();
+        }
+        if let Ok(mut cache) = self.cache.write() {
+            if cache.len() >= 4096 {
+                cache.retain(|_, entry| entry.expires_at > Instant::now());
+                if cache.len() >= 4096 {
+                    cache.clear();
+                }
+            }
             cache.insert(
                 key,
                 CacheEntry {
-                    ips: addrs.iter().map(|a| a.ip().to_canonical()).collect(),
+                    ips: ips.clone(),
                     expires_at: Instant::now() + CACHE_TTL,
                 },
             );
         }
-        Ok(addrs)
+        Ok(ips
+            .into_iter()
+            .map(|ip| SocketAddr::new(ip, port))
+            .collect())
     }
 
-    async fn query_upstream(&self, upstream: &Upstream, domain: &str) -> io::Result<Vec<IpAddr>> {
-        let mut a = build_dns_query(domain, 1)?;
-        let mut aaaa = build_dns_query(domain, 28)?;
+    async fn query_pair(
+        &self,
+        upstream: &Upstream,
+        a: &[u8],
+        aaaa: &[u8],
+    ) -> io::Result<Vec<IpAddr>> {
         let (r4, r6) = match upstream {
-            Upstream::Udp(addr) => {
-                tokio::join!(timed(query_udp(*addr, &a)), timed(query_udp(*addr, &aaaa)))
-            }
-            Upstream::Doh(url) => {
-                let client = self
-                    .http_client
-                    .as_ref()
-                    .ok_or_else(|| io::Error::other("DoH client initialization failed"))?;
-                tokio::join!(
-                    timed(query_doh(client, url, &a)),
-                    timed(query_doh(client, url, &aaaa))
-                )
-            }
+            // Resolve the upstream once per pair, not once per address family.
             Upstream::Dot(server) => {
                 let addresses = timed(server.addresses(self)).await?;
                 tokio::join!(
-                    timed(server.query_dot(self, &addresses, &a)),
-                    timed(server.query_dot(self, &addresses, &aaaa)),
+                    timed(server.query_dot(self, &addresses, a)),
+                    timed(server.query_dot(self, &addresses, aaaa))
                 )
             }
-            Upstream::Doq(server) => {
-                a[..2].fill(0);
-                aaaa[..2].fill(0);
-                let connection = timed(server.connection(self)).await?;
-                tokio::join!(
-                    timed(query_doq(&connection, &a)),
-                    timed(query_doq(&connection, &aaaa))
-                )
-            }
-            Upstream::System => {
-                let addrs = timeout(DNS_TIMEOUT, lookup_host((domain, 0))).await??;
-                return Ok(addrs.map(|addr| addr.ip()).collect());
-            }
+            _ => tokio::join!(self.exchange(upstream, a), self.exchange(upstream, aaaa)),
         };
-        collect_answers(r4, &a, r6, &aaaa)
+        collect_answers(r4, a, r6, aaaa)
+    }
+
+    async fn lookup_system(&self, host: &str) -> io::Result<Vec<SocketAddr>> {
+        if !self.system_resolver_fallback {
+            return Err(invalid_input("system DNS resolution is disabled"));
+        }
+        let addrs = timeout(DNS_TIMEOUT, lookup_host((host, 0))).await??;
+        Ok(addrs.collect())
     }
 
     async fn bootstrap(&self, host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
         if self.bootstrap_servers.is_empty() {
-            return Ok(lookup_host((host, port)).await?.collect());
+            return Ok(self
+                .lookup_system(host)
+                .await?
+                .into_iter()
+                .map(|addr| SocketAddr::new(addr.ip(), port))
+                .collect());
         }
         for &server in &self.bootstrap_servers {
             let a = build_dns_query(host, 1)?;
             let aaaa = build_dns_query(host, 28)?;
-            let (r4, r6) = tokio::join!(query_udp(server, &a), query_udp(server, &aaaa));
+            let (r4, r6) = tokio::join!(
+                timed(exchange_udp(server, &a)),
+                timed(exchange_udp(server, &aaaa))
+            );
             if let Ok(ips) = collect_answers(r4, &a, r6, &aaaa)
                 && !ips.is_empty()
             {
@@ -461,6 +630,251 @@ impl DnsResolver {
             io::ErrorKind::NotFound,
             "DNS bootstrap returned no addresses",
         ))
+    }
+
+    async fn answer(&self, packet: &[u8]) -> Option<Vec<u8>> {
+        if packet.len() < 12 || packet[2] & 0x80 != 0 {
+            return None;
+        }
+        if packet[2] & 0x78 != 0 {
+            return Some(local_reply(packet, None, 4, &[]));
+        }
+        let Some(q) = parse_question(packet) else {
+            return Some(local_reply(packet, None, 1, &[]));
+        };
+        if q.class != 1 {
+            return Some(local_reply(packet, Some(&q), 4, &[]));
+        }
+        // Synthesize only routable hostnames. AAAA, HTTPS/SVCB hints, and ANY
+        // responses must not expose addresses outside the IPv4 Fake-IP mapping.
+        if let Some(pool) = &self.fake_ip
+            && !q.name.is_empty()
+            && !self.is_filtered(&q.name)
+            && crate::route::Target::new(&q.name, 1).is_ok_and(|t| t.ip().is_none())
+        {
+            match q.kind {
+                1 => {
+                    let ip = pool.write().ok().and_then(|mut pool| pool.assign(&q.name));
+                    return Some(match ip {
+                        Some(ip) => local_reply(packet, Some(&q), 0, &[IpAddr::V4(ip)]),
+                        None => local_reply(packet, Some(&q), 2, &[]),
+                    });
+                }
+                28 | 64 | 65 | 255 => return Some(local_reply(packet, Some(&q), 0, &[])),
+                _ => {}
+            }
+        }
+        let (servers, allow_fallback) = self.servers_for(&q.name);
+        for upstream in servers {
+            // Use an independent ID, restoring the client's ID before responding.
+            let mut query = packet.to_vec();
+            query[..2].copy_from_slice(&rand::random::<u16>().to_be_bytes());
+            if let Ok(mut reply) = self.exchange(upstream, &query).await
+                && reply[2] & 2 == 0
+                && matches!(reply[3] & 15, 0 | 3)
+            {
+                reply[..2].copy_from_slice(&packet[..2]);
+                return Some(reply);
+            }
+        }
+        if allow_fallback && let Ok(reply) = self.exchange(&Upstream::System, packet).await {
+            return Some(reply);
+        }
+        Some(local_reply(packet, Some(&q), 2, &[]))
+    }
+}
+
+pub struct DnsListener {
+    udp: Arc<UdpSocket>,
+    tcp: TcpListener,
+}
+
+impl DnsListener {
+    pub async fn bind(config: &DnsConfig) -> io::Result<Option<Self>> {
+        let Some(addr) = listener_addr(config)? else {
+            return Ok(None);
+        };
+        let tcp = TcpListener::bind(addr).await?;
+        let udp = Arc::new(UdpSocket::bind(tcp.local_addr()?).await?);
+        Ok(Some(Self { udp, tcp }))
+    }
+
+    pub fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.tcp.local_addr()
+    }
+
+    pub async fn serve(self, router: Arc<RwLock<Arc<Router>>>) -> io::Result<()> {
+        let udp_slots = Arc::new(Semaphore::new(128));
+        let tcp_slots = Arc::new(Semaphore::new(64));
+        let mut tasks = JoinSet::new();
+        let mut buf = vec![0; MAX_PACKET];
+        loop {
+            tokio::select! {
+                received = self.udp.recv_from(&mut buf) => {
+                    let (n, remote) = match received {
+                        Ok(pair) => pair,
+                        // Windows UDP sockets may surface an earlier ICMP port-unreachable.
+                        Err(err) if err.kind() == io::ErrorKind::ConnectionReset => continue,
+                        Err(err) => return Err(err),
+                    };
+                    let Ok(permit) = udp_slots.clone().try_acquire_owned() else { continue; };
+                    let (sock, router, packet) = (self.udp.clone(), router.clone(), buf[..n].to_vec());
+                    tasks.spawn(async move {
+                        let _permit = permit;
+                        if let Some(reply) = listener_reply(&router, &packet).await {
+                            // Use the classic UDP limit; clients can use TCP for larger responses.
+                            let reply = if reply.len() > 512 {
+                                let mut truncated = local_reply(&packet, parse_question(&packet).as_ref(), reply[3] & 15, &[]);
+                                truncated[2] |= 2;
+                                truncated
+                            } else { reply };
+                            let _ = sock.send_to(&reply, remote).await;
+                        }
+                    });
+                }
+                accepted = self.tcp.accept() => {
+                    let (mut stream, _) = accepted?;
+                    let Ok(permit) = tcp_slots.clone().try_acquire_owned() else { continue; };
+                    let router = router.clone();
+                    tasks.spawn(async move {
+                        let _permit = permit;
+                        loop {
+                            let Ok(Ok(packet)) = timeout(DNS_TIMEOUT, read_frame(&mut stream)).await else { break; };
+                            let Some(reply) = listener_reply(&router, &packet).await else { break; };
+                            if !matches!(timeout(DNS_TIMEOUT, write_frame(&mut stream, &reply)).await, Ok(Ok(()))) {
+                                break;
+                            }
+                        }
+                    });
+                }
+                _ = tasks.join_next(), if !tasks.is_empty() => {}
+            }
+        }
+    }
+}
+
+pub(crate) async fn listener_reply(router: &RwLock<Arc<Router>>, packet: &[u8]) -> Option<Vec<u8>> {
+    let resolver = router.read().ok()?.outbounds().dns().clone();
+    match timeout(Duration::from_secs(12), resolver.answer(packet)).await {
+        Ok(reply) => reply,
+        Err(_) => Some(local_reply(packet, parse_question(packet).as_ref(), 2, &[])),
+    }
+}
+
+struct Question {
+    name: String,
+    kind: u16,
+    class: u16,
+    end: usize,
+}
+
+fn parse_question(packet: &[u8]) -> Option<Question> {
+    if packet.get(4..6)? != [0, 1] {
+        return None;
+    }
+    // The single question's name cannot legally point to a preceding DNS name.
+    let mut at = 12;
+    let mut labels = Vec::new();
+    loop {
+        let len = usize::from(*packet.get(at)?);
+        at += 1;
+        if len == 0 {
+            break;
+        }
+        if len > 63 || at + len > 266 {
+            return None;
+        }
+        let label = packet.get(at..at + len)?;
+        if !label
+            .iter()
+            .all(|b| b.is_ascii_graphic() && *b != b'.' && *b != b'\\')
+        {
+            return None;
+        }
+        labels.push(std::str::from_utf8(label).ok()?);
+        at += len;
+    }
+    let fields = packet.get(at..at + 4)?;
+    Some(Question {
+        name: labels.join(".").to_ascii_lowercase(),
+        kind: u16::from_be_bytes([fields[0], fields[1]]),
+        class: u16::from_be_bytes([fields[2], fields[3]]),
+        end: at + 4,
+    })
+}
+
+fn response_matches(query: &[u8], reply: &[u8]) -> bool {
+    if reply.len() < 12 || query[..2] != reply[..2] || reply[2] & 0xf8 != 0x80 {
+        return false;
+    }
+    match (parse_question(query), parse_question(reply)) {
+        (Some(a), Some(b)) => (a.name, a.kind, a.class) == (b.name, b.kind, b.class),
+        _ => false,
+    }
+}
+
+fn local_reply(query: &[u8], q: Option<&Question>, rcode: u8, ips: &[IpAddr]) -> Vec<u8> {
+    let mut reply = vec![0; 12];
+    reply[..2].copy_from_slice(&query[..2]);
+    reply[2] = 0x80 | (query[2] & 0x79); // QR plus original opcode and RD
+    reply[3] = 0x80 | (query[3] & 0x10) | rcode; // RA and original CD
+    if let Some(q) = q {
+        reply[5] = 1;
+        reply.extend_from_slice(&query[12..q.end]);
+        reply[7] = ips.len() as u8;
+        for ip in ips {
+            reply.extend_from_slice(&[0xc0, 0x0c]);
+            reply.extend_from_slice(&q.kind.to_be_bytes());
+            reply.extend_from_slice(&1u16.to_be_bytes());
+            reply.extend_from_slice(&FAKE_TTL.to_be_bytes());
+            match ip {
+                IpAddr::V4(ip) => {
+                    reply.extend_from_slice(&4u16.to_be_bytes());
+                    reply.extend_from_slice(&ip.octets());
+                }
+                IpAddr::V6(ip) => {
+                    reply.extend_from_slice(&16u16.to_be_bytes());
+                    reply.extend_from_slice(&ip.octets());
+                }
+            }
+        }
+    }
+    reply
+}
+
+pub(crate) async fn read_frame(
+    stream: &mut (impl tokio::io::AsyncRead + Unpin),
+) -> io::Result<Vec<u8>> {
+    let len = stream.read_u16().await?;
+    let mut packet = vec![0; usize::from(len)];
+    stream.read_exact(&mut packet).await?;
+    Ok(packet)
+}
+
+pub(crate) async fn write_frame(
+    stream: &mut (impl tokio::io::AsyncWrite + Unpin),
+    packet: &[u8],
+) -> io::Result<()> {
+    let len = u16::try_from(packet.len()).map_err(io::Error::other)?;
+    stream.write_u16(len).await?;
+    stream.write_all(packet).await
+}
+
+async fn query_tcp(server: SocketAddr, packet: &[u8]) -> io::Result<Vec<u8>> {
+    timeout(DNS_TIMEOUT, async {
+        let mut stream = TcpStream::connect(server).await?;
+        write_frame(&mut stream, packet).await?;
+        read_frame(&mut stream).await
+    })
+    .await?
+}
+
+async fn exchange_udp(server: SocketAddr, packet: &[u8]) -> io::Result<Vec<u8>> {
+    let reply = query_udp(server, packet).await?;
+    if response_matches(packet, &reply) && reply[2] & 2 != 0 {
+        query_tcp(server, packet).await
+    } else {
+        Ok(reply)
     }
 }
 
@@ -529,7 +943,7 @@ fn parse_upstream(raw: &str) -> Option<Upstream> {
         {
             return None;
         }
-        return Some(Upstream::Doh(url.into()));
+        return Some(Upstream::Doh(url));
     }
     if let Some(authority) = trimmed.strip_prefix("tls://") {
         return SecureServer::parse(authority, false).map(Upstream::Dot);
@@ -559,7 +973,7 @@ async fn query_udp(server: SocketAddr, query: &[u8]) -> io::Result<Vec<u8>> {
     timeout(DNS_TIMEOUT, socket.send(query))
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "DNS UDP send timeout"))??;
-    let mut buf = vec![0u8; 1500];
+    let mut buf = vec![0u8; MAX_PACKET];
     let n = timeout(DNS_TIMEOUT, socket.recv(&mut buf))
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "DNS UDP recv timeout"))??;
@@ -568,7 +982,7 @@ async fn query_udp(server: SocketAddr, query: &[u8]) -> io::Result<Vec<u8>> {
 }
 
 fn build_dns_query(domain: &str, qtype: u16) -> io::Result<Vec<u8>> {
-    if domain.len() > 253 {
+    if domain.trim_end_matches('.').len() > 253 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "DNS name too long",
@@ -599,21 +1013,12 @@ fn build_dns_query(domain: &str, qtype: u16) -> io::Result<Vec<u8>> {
 fn parse_dns_response(packet: &[u8], query: &[u8]) -> io::Result<Vec<IpAddr>> {
     let mut ips = Vec::new();
     let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid DNS response");
-    if packet.len() < 12
-        || packet[..2] != query[..2]
-        || packet[2] & 0xfa != 0x80
-        || packet[4..6] != [0, 1]
-    {
+    let question = parse_question(query).ok_or_else(invalid)?;
+    if !response_matches(query, packet) || packet[2] & 2 != 0 {
         return Err(invalid());
     }
-    let question_end = skip_dns_name(packet, 12).ok_or_else(invalid)? + 4;
-    if !packet
-        .get(12..question_end)
-        .is_some_and(|question| question.eq_ignore_ascii_case(&query[12..]))
-    {
-        return Err(invalid());
-    }
-    let qtype = u16::from_be_bytes([query[query.len() - 4], query[query.len() - 3]]);
+    let question_end = parse_question(packet).ok_or_else(invalid)?.end;
+    let qtype = question.kind;
     match packet[3] & 0x0f {
         0 => {}
         3 => return Ok(ips), // NXDOMAIN
@@ -685,9 +1090,6 @@ fn skip_dns_name(packet: &[u8], mut offset: usize) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
 
     fn tls_fixture() -> (Arc<rustls::ClientConfig>, rustls::ServerConfig) {
         use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
@@ -791,25 +1193,32 @@ nameserver-policy:
         let config: DnsConfig = serde_yaml::from_str(&format!(
             "enable: true\nnameserver: ['{regular}']\nnameserver-policy:\n  'rule-set:test': '{policy}'"
         )).unwrap();
-        let providers = HashMap::from([("test".to_owned(), vec![
-            RawRule::Structured {
-                kind: "DOMAIN-SUFFIX".to_owned(),
-                value: "controlled.test".to_owned(),
-                target: String::new(),
-                no_resolve: false,
-            },
-            RawRule::Structured {
-                kind: "IP-CIDR".to_owned(),
-                value: "192.0.2.0/24".to_owned(),
-                target: String::new(),
-                no_resolve: false,
-            },
-        ])]);
+        let providers = HashMap::from([(
+            "test".to_owned(),
+            vec![
+                RawRule::Structured {
+                    kind: "DOMAIN-SUFFIX".to_owned(),
+                    value: "controlled.test".to_owned(),
+                    target: String::new(),
+                    no_resolve: false,
+                },
+                RawRule::Structured {
+                    kind: "IP-CIDR".to_owned(),
+                    value: "192.0.2.0/24".to_owned(),
+                    target: String::new(),
+                    no_resolve: false,
+                },
+            ],
+        )]);
         let resolver = DnsResolver::with_domain_sets(&config, &providers, None);
-        assert_eq!(resolver.resolve("www.controlled.test", 443).await.unwrap()[0].ip(),
-            IpAddr::V4(Ipv4Addr::new(192, 0, 2, 20)));
-        assert_eq!(resolver.resolve("uncontrolled.test", 443).await.unwrap()[0].ip(),
-            IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)));
+        assert_eq!(
+            resolver.resolve("www.controlled.test", 443).await.unwrap()[0].ip(),
+            IpAddr::V4(Ipv4Addr::new(192, 0, 2, 20))
+        );
+        assert_eq!(
+            resolver.resolve("uncontrolled.test", 443).await.unwrap()[0].ip(),
+            IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10))
+        );
         assert_eq!(regular_calls.await.unwrap(), 2);
         assert_eq!(policy_calls.await.unwrap(), 2);
     }
@@ -941,16 +1350,41 @@ nameserver-policy:
     }
 
     #[test]
-    fn fake_ip_roundtrip_and_filter() {
-        let mut pool = FakeIpPool::new(
-            Some("198.18.0.1/16"),
-            vec!["*.lan".to_owned(), "localhost".to_owned()],
+    fn exhausted_fake_pool_never_recycles_live_addresses() {
+        let mut pool = FakeIpPool::new("198.18.0.0/30".parse().unwrap());
+        let ip = pool.assign("first.test").unwrap();
+        assert_eq!(ip, Ipv4Addr::new(198, 18, 0, 2));
+        assert_eq!(pool.assign("second.test"), None);
+        assert_eq!(pool.assign("first.test"), Some(ip));
+        assert_eq!(pool.lookup(IpAddr::V4(ip)).as_deref(), Some("first.test"));
+    }
+
+    #[tokio::test]
+    async fn system_fallback_can_be_disabled_even_without_custom_dns() {
+        let cfg = DnsConfig {
+            system_resolver_fallback: Some(false),
+            ..Default::default()
+        };
+        let dns = DnsResolver::new(&cfg);
+        assert!(dns.resolve("localhost", 443).await.is_err());
+        assert_eq!(
+            dns.resolve("127.0.0.1", 443).await.unwrap(),
+            vec!["127.0.0.1:443".parse().unwrap()]
         );
-        assert!(pool.assign("localhost").is_none());
-        assert!(pool.assign("router.lan").is_none());
-        let ip = pool.assign("example.com").unwrap();
-        assert_eq!(pool.assign("EXAMPLE.COM").unwrap(), ip);
-        assert_eq!(pool.lookup(IpAddr::V4(ip)).as_deref(), Some("example.com"));
+        let dns = DnsResolver::new(&DnsConfig::default());
+        assert!(!dns.resolve("localhost", 443).await.unwrap().is_empty());
+    }
+
+    #[test]
+    fn mismatched_responses_are_rejected() {
+        let query = build_dns_query("one.test", 1).unwrap();
+        let mut reply = local_reply(&query, parse_question(&query).as_ref(), 0, &[]);
+        assert!(response_matches(&query, &reply));
+        reply[0] ^= 1;
+        assert!(!response_matches(&query, &reply));
+        reply[0] ^= 1;
+        reply[13] = b'x';
+        assert!(!response_matches(&query, &reply));
     }
 
     #[test]
@@ -958,5 +1392,96 @@ nameserver-policy:
         let packet = build_dns_query("example.com", 1).unwrap();
         assert!(packet.len() > 12);
         assert_eq!(&packet[4..6], &[0, 1]);
+    }
+    #[tokio::test]
+    async fn fake_ip_any_returns_only_the_question() {
+        let config: DnsConfig = serde_yaml::from_str(
+            "enable: true\nenhanced-mode: fake-ip\nsystem-resolver-fallback: false\n",
+        )
+        .unwrap();
+        let dns = DnsResolver::new(&config);
+        let query = build_dns_query("fake.test", 255).unwrap();
+        let reply = dns.answer(&query).await.unwrap();
+        assert!(response_matches(&query, &reply));
+        assert_eq!(reply[3] & 15, 0); // NOERROR
+        assert_eq!(&reply[6..12], &[0; 6]); // no resource records
+        assert_eq!(&reply[12..], &query[12..]);
+    }
+
+    #[tokio::test]
+    async fn live_fake_ip_reload_preserves_mapping_and_updates_policy() {
+        let (upstream, calls) = udp_fixture(55).await;
+        let mut config: DnsConfig = serde_yaml::from_str(&format!(
+            "enable: true\nlisten: '127.0.0.1:0'\nenhanced-mode: fake-ip\nsystem-resolver-fallback: false\nnameserver-policy:\n  'rule-set:filtered': '{upstream}'\n"
+        )).unwrap();
+        let query = build_dns_query("fake.test", 1).unwrap();
+        let dns = DnsResolver::new(&config);
+        let ips = parse_dns_response(&dns.answer(&query).await.unwrap(), &query).unwrap();
+        assert_eq!(ips, [IpAddr::V4(Ipv4Addr::new(198, 18, 0, 2))]);
+        for kind in [28, 64, 65] {
+            let query = build_dns_query("FAKE.test.", kind).unwrap();
+            let reply = dns.answer(&query).await.unwrap();
+            assert!(parse_dns_response(&reply, &query).unwrap().is_empty());
+        }
+        config.fake_ip_filter.push("*.test".to_owned());
+        let providers = HashMap::from([(
+            "filtered".to_owned(),
+            vec![RawRule::Structured {
+                kind: "DOMAIN".to_owned(),
+                value: "fake.test".to_owned(),
+                target: String::new(),
+                no_resolve: false,
+            }],
+        )]);
+        let next = dns.reconfigure(&config, &providers, None).unwrap();
+        assert_eq!(next.lookup_fake_ip(ips[0]).as_deref(), Some("fake.test"));
+        let reply = next.answer(&query).await.unwrap();
+        assert_eq!(
+            parse_dns_response(&reply, &query).unwrap(),
+            [IpAddr::V4(Ipv4Addr::new(192, 0, 2, 55))]
+        );
+        assert_eq!(calls.await.unwrap(), 1);
+        config.fake_ip_range = Some("198.19.0.0/16".to_owned());
+        assert!(next.reconfigure(&config, &providers, None).is_err());
+    }
+
+    #[tokio::test]
+    async fn strict_dns_blocks_explicit_system_upstream_and_hostname_bootstrap() {
+        let config: DnsConfig = serde_yaml::from_str(
+            "enable: true\nsystem-resolver-fallback: false\nnameserver: [system]\n",
+        )
+        .unwrap();
+        let dns = DnsResolver::new(&config);
+        assert!(dns.bootstrap("localhost", 853).await.is_err());
+        assert!(dns.resolve("localhost", 443).await.is_err());
+        let reply = dns
+            .answer(&build_dns_query("localhost", 1).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(reply[3] & 15, 2);
+    }
+
+    #[test]
+    fn fake_ip_reload_requires_restart_without_a_socket_listener() {
+        let config: DnsConfig =
+            serde_yaml::from_str("enable: true\nenhanced-mode: fake-ip\n").unwrap();
+        let dns = DnsResolver::new(&config);
+        assert!(dns.listen.is_none());
+        let mut next = config;
+        next.fake_ip_range = Some("198.18.42.1/16".to_owned());
+        let replacement = dns.reconfigure(&next, &HashMap::new(), None).unwrap();
+        assert!(Arc::ptr_eq(
+            dns.fake_ip.as_ref().unwrap(),
+            replacement.fake_ip.as_ref().unwrap()
+        ));
+
+        for config in [
+            "enable: true\nenhanced-mode: fake-ip\nfake-ip-range: 198.19.0.0/16\n",
+            "enable: true\nenhanced-mode: redir-host\n",
+        ] {
+            let next = serde_yaml::from_str(config).unwrap();
+            let error = dns.reconfigure(&next, &HashMap::new(), None).err().unwrap();
+            assert!(error.to_string().contains("requires a restart"));
+        }
     }
 }

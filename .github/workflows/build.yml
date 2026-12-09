@@ -1,0 +1,82 @@
+name: build
+
+on:
+  push:
+    branches: [main, 'release/**']
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        features: ['', '--features chrome-tls']
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.features == '' && 'default' || 'chrome' }}
+      - name: Test
+        env:
+          FEATURES: ${{ matrix.features }}
+        run: cargo test --locked $FEATURES
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.x'
+      - run: cargo test --locked
+      - run: cargo build --locked --release
+      - run: python tests/smoke.py target/release/AvenRoute.exe
+      - name: Package verified executable
+        shell: pwsh
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          $versionOutput = & target/release/AvenRoute.exe --version
+          if ($LASTEXITCODE -ne 0 -or $versionOutput -notmatch '^AvenRoute ([0-9][0-9A-Za-z.+-]*)$') { throw 'Unexpected version output' }
+          $version = $Matches[1]
+          if ($env:REF_TYPE -eq 'tag' -and $env:REF_NAME -ne "v$version") { throw 'Version does not match tag' }
+          New-Item -ItemType Directory -Force artifacts | Out-Null
+          $archive = "AvenRoute-$version-windows-x86_64.zip"
+          Compress-Archive -Path target/release/AvenRoute.exe,README.md,CHANGELOG.md,avenroute.example.yaml,avenroute.example.toml -DestinationPath "artifacts/$archive"
+          $sha = (Get-FileHash -Algorithm SHA256 "artifacts/$archive").Hash.ToLowerInvariant()
+          "$sha  $archive" | Set-Content -Encoding ascii artifacts/SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-x86_64
+          path: artifacts/
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [linux, windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-x86_64
+          path: artifacts
+      - run: sha256sum --check SHA256SUMS.txt
+        working-directory: artifacts
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/*
+          fail_on_unmatched_files: true
+          draft: true
+          prerelease: ${{ contains(github.ref_name, '-') }}
