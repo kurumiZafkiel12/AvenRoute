@@ -2,7 +2,7 @@ name: build
 
 on:
   push:
-    branches: [main, 'release/**']
+    branches: [main, 'release/**', 'fix/linux-tun']
     tags: ['v*']
   pull_request:
     branches: [main]
