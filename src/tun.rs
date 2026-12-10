@@ -1,29 +1,34 @@
 use std::io;
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "linux", test))]
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::{Arc, RwLock};
 
-#[cfg(any(windows, test))]
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "linux")]
+pub use linux::start_tun;
+
+#[cfg(any(windows, target_os = "linux", test))]
 mod packet;
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "linux", test))]
 mod sniff;
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "linux", test))]
 mod tcp;
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "linux", test))]
 mod udp_flow;
 
 use crate::config::TunConfig;
 use crate::route::Router;
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "linux", test))]
 use crate::outbound::OutboundManager;
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "linux", test))]
 use crate::route::Target;
 
 #[cfg(any(windows, test))]
 const TUN_IPV6: std::net::Ipv6Addr = std::net::Ipv6Addr::new(0xfd00, 0xa7e0, 0x726f, 0, 0, 0, 0, 1);
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "linux", test))]
 fn hijack_dns(rules: &[String], tcp: bool, dest: SocketAddr) -> bool {
     rules.iter().any(|rule| {
         let address = match rule.trim().split_once("://") {
@@ -39,14 +44,14 @@ fn hijack_dns(rules: &[String], tcp: bool, dest: SocketAddr) -> bool {
     })
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "linux", test))]
 struct UdpDatagram {
     source: SocketAddr,
     destination: SocketAddr,
     payload: std::ops::Range<usize>,
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "linux", test))]
 fn parse_udp_datagram(packet: &[u8]) -> Option<UdpDatagram> {
     use smoltcp::wire::{IpProtocol, UdpPacket};
     if packet.first()? >> 4 == 4 {
@@ -71,7 +76,7 @@ fn parse_udp_datagram(packet: &[u8]) -> Option<UdpDatagram> {
     })
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "linux", test))]
 fn build_udp_packet(
     source: SocketAddr,
     destination: SocketAddr,
@@ -107,7 +112,7 @@ fn build_udp_packet(
     }
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "linux", test))]
 fn parse_ipv4_udp_datagram(packet: &[u8]) -> Option<UdpDatagram> {
     use smoltcp::wire::{IpProtocol, Ipv4Packet, UdpPacket};
 
@@ -132,7 +137,7 @@ fn parse_ipv4_udp_datagram(packet: &[u8]) -> Option<UdpDatagram> {
     })
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "linux", test))]
 fn build_ipv4_udp_packet(
     source: SocketAddrV4,
     destination: SocketAddrV4,
@@ -158,7 +163,7 @@ fn build_ipv4_udp_packet(
     Some(pkt)
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "linux", test))]
 fn ipv4_checksum(header: &[u8]) -> u16 {
     let mut sum = 0u32;
     for chunk in header.chunks_exact(2) {
@@ -172,14 +177,9 @@ fn ipv4_checksum(header: &[u8]) -> u16 {
 
 #[cfg(windows)]
 pub async fn start_tun(cfg: TunConfig, router: Arc<RwLock<Arc<Router>>>) -> io::Result<()> {
-    use std::future::{Future, poll_fn};
     use std::path::PathBuf;
     use std::process::Command;
-    use std::task::Poll;
-    use std::time::Duration;
-    use tokio::io::{AsyncWriteExt, copy_bidirectional};
-    use tokio::sync::{Semaphore, mpsc};
-    use tokio::time::{Instant, sleep, timeout};
+    use tokio::sync::mpsc;
 
     let dll_candidates = [
         std::env::current_exe()
@@ -271,11 +271,8 @@ pub async fn start_tun(cfg: TunConfig, router: Arc<RwLock<Arc<Router>>>) -> io::
             })?,
     );
     let _session_guard = SessionGuard(Arc::clone(&session));
-    let mut tcp = tcp::TcpLayer::new(
-        Ipv4Addr::new(198, 18, 0, 1),
-        TUN_IPV6,
-        usize::from(cfg.mtu.unwrap_or(1500).clamp(1280, 1500)),
-    );
+    let mtu = usize::from(cfg.mtu.unwrap_or(1500).clamp(1280, 1500));
+    let tcp = tcp::TcpLayer::new(Ipv4Addr::new(198, 18, 0, 1), Some(TUN_IPV6), mtu);
     println!("TUN {dev_name} 198.18.0.1/16 {TUN_IPV6}");
 
     let (packet_tx, mut packet_rx) = mpsc::channel(256);
@@ -292,11 +289,40 @@ pub async fn start_tun(cfg: TunConfig, router: Arc<RwLock<Arc<Router>>>) -> io::
         Ok(())
     });
 
+    run_data_plane(
+        cfg,
+        router,
+        tcp,
+        None,
+        |cx| packet_rx.poll_recv(cx).map(|packet| Ok(packet)),
+        move |raw| send_packet(&session, &raw),
+    )
+    .await?;
+    receive.await?
+}
+
+/// Shared Wintun/Linux forwarding. Only device I/O and link setup differ.
+#[cfg(any(windows, target_os = "linux"))]
+async fn run_data_plane(
+    cfg: TunConfig,
+    router: Arc<RwLock<Arc<Router>>>,
+    mut tcp: tcp::TcpLayer,
+    ipv4_mtu: Option<usize>,
+    mut receive: impl FnMut(&mut std::task::Context<'_>) -> std::task::Poll<io::Result<Option<Vec<u8>>>>,
+    send: impl Fn(Vec<u8>) + Clone + Send + Sync + 'static,
+) -> io::Result<()> {
+    use std::future::{Future, poll_fn};
+    use std::task::Poll;
+    use std::time::Duration;
+    use tokio::io::{AsyncWriteExt, copy_bidirectional};
+    use tokio::sync::Semaphore;
+    use tokio::time::{Instant, sleep, timeout};
+
     let udp_slots = Arc::new(Semaphore::new(64));
     let direct_flows = udp_flow::FlowPool::default();
     let mut timer = Box::pin(sleep(Duration::ZERO));
     while let Some(packet) = tokio::select! {
-        packet = packet_rx.recv() => packet,
+        packet = poll_fn(&mut receive) => packet?,
         packet = poll_fn(|cx| {
             tcp.drive(cx, |dest, mut client| {
                 if hijack_dns(&cfg.dns_hijack, true, dest) {
@@ -338,7 +364,7 @@ pub async fn start_tun(cfg: TunConfig, router: Arc<RwLock<Arc<Router>>>) -> io::
                     }
                     let _ = copy_bidirectional(&mut client, &mut upstream).await;
                 }).abort_handle()
-            }, |raw| send_packet(&session, &raw));
+            }, &send);
             if let Some(delay) = tcp.poll_delay() {
                 timer.as_mut().reset(Instant::now() + delay);
                 if timer.as_mut().poll(cx).is_ready() {
@@ -348,6 +374,9 @@ pub async fn start_tun(cfg: TunConfig, router: Arc<RwLock<Arc<Router>>>) -> io::
             Poll::Pending::<Option<Vec<u8>>>
         }) => packet,
     } {
+        if ipv4_mtu.is_some_and(|mtu| !linux_ipv4_ingress(&packet, mtu)) {
+            continue;
+        }
         // The TCP path validates the entire packet before giving it to smoltcp.
         if packet::IpPacket::parse(&packet)
             .is_some_and(|ip| ip.protocol == smoltcp::wire::IpProtocol::Tcp)
@@ -363,7 +392,7 @@ pub async fn start_tun(cfg: TunConfig, router: Arc<RwLock<Arc<Router>>>) -> io::
         };
         let hijack = hijack_dns(&cfg.dns_hijack, false, datagram.destination);
         let router = Arc::clone(&router);
-        let session = Arc::clone(&session);
+        let send = send.clone();
         let direct_flows = direct_flows.clone();
         let UdpDatagram {
             source,
@@ -375,9 +404,9 @@ pub async fn start_tun(cfg: TunConfig, router: Arc<RwLock<Arc<Router>>>) -> io::
             let payload = &packet[payload];
             if hijack {
                 if let Some(reply) = crate::dns::listener_reply(&router, payload).await
-                    && let Some(raw) = build_udp_packet(destination, source, &reply)
+                    && let Some(raw) = udp_reply(destination, source, &reply, ipv4_mtu)
                 {
-                    send_packet(&session, &raw);
+                    send(raw);
                 }
                 return;
             }
@@ -416,8 +445,8 @@ pub async fn start_tun(cfg: TunConfig, router: Arc<RwLock<Arc<Router>>>) -> io::
                         {
                             return false;
                         }
-                        if let Some(raw) = build_udp_packet(destination, source, reply) {
-                            send_packet(&session, &raw);
+                        if let Some(raw) = udp_reply(destination, source, reply, ipv4_mtu) {
+                            send(raw);
                         }
                         true
                     });
@@ -425,12 +454,60 @@ pub async fn start_tun(cfg: TunConfig, router: Arc<RwLock<Arc<Router>>>) -> io::
                 }
                 Err(_) => return,
             };
-            if let Some(raw) = build_udp_packet(destination, source, &reply) {
-                send_packet(&session, &raw);
+            if let Some(raw) = udp_reply(destination, source, &reply, ipv4_mtu) {
+                send(raw);
             }
         });
     }
-    receive.await?
+    Ok(())
+}
+
+#[cfg(any(windows, target_os = "linux", test))]
+fn linux_ipv4_ingress(raw: &[u8], mtu: usize) -> bool {
+    use smoltcp::wire::{IpProtocol, Ipv4Packet, UdpPacket};
+    if raw.len() > mtu || raw.first().is_none_or(|byte| byte >> 4 != 4) {
+        return false;
+    }
+    let Ok(ip) = Ipv4Packet::new_checked(raw) else {
+        return false;
+    };
+    let source = ip.src_addr();
+    let dest = ip.dst_addr();
+    if ip.header_len() < 20
+        || ip.more_frags()
+        || ip.frag_offset() != 0
+        || !ip.verify_checksum()
+        || source.is_unspecified()
+        || source.is_broadcast()
+        || source.is_multicast()
+        || dest.is_unspecified()
+        || dest.is_broadcast()
+        || dest.is_multicast()
+    {
+        return false;
+    }
+    match ip.next_header() {
+        IpProtocol::Tcp => true, // TCP checksums are verified by smoltcp.
+        IpProtocol::Udp => UdpPacket::new_checked(ip.payload()).is_ok_and(|udp| {
+            udp.src_port() != 0
+                && !matches!((udp.src_port(), udp.dst_port()), (67, 68) | (68, 67))
+                && (udp.checksum() == 0 || udp.verify_checksum(&source.into(), &dest.into()))
+        }),
+        _ => false,
+    }
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+fn udp_reply(
+    source: SocketAddr,
+    destination: SocketAddr,
+    payload: &[u8],
+    ipv4_mtu: Option<usize>,
+) -> Option<Vec<u8>> {
+    if ipv4_mtu.is_some_and(|mtu| payload.len() > mtu - 28) {
+        return None;
+    }
+    build_udp_packet(source, destination, payload)
 }
 
 #[cfg(windows)]
@@ -453,15 +530,15 @@ fn send_packet(session: &Arc<wintun::Session>, raw: &[u8]) {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 pub async fn start_tun(_cfg: TunConfig, _router: Arc<RwLock<Arc<Router>>>) -> io::Result<()> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
-        "Wintun TUN mode is currently implemented for Windows x64",
+        "TUN mode is supported on Windows and Linux",
     ))
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "linux", test))]
 async fn direct_udp_peer(target: &Target, outbounds: &OutboundManager) -> io::Result<SocketAddr> {
     outbounds.resolve_direct_udp(target).await
 }
@@ -469,6 +546,33 @@ async fn direct_udp_peer(target: &Target, outbounds: &OutboundManager) -> io::Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn linux_ingress_accepts_only_supported_ipv4_packets() {
+        let source = "198.18.0.1:50000".parse().unwrap();
+        let destination = "192.0.2.1:53".parse().unwrap();
+        let raw = build_udp_packet(source, destination, b"hello").unwrap();
+        assert!(linux_ipv4_ingress(&raw, raw.len()));
+        assert!(!linux_ipv4_ingress(&raw, raw.len() - 1));
+
+        let mut bad = raw.clone();
+        bad[11] ^= 1;
+        assert!(!linux_ipv4_ingress(&bad, 1500));
+        let mut bad = raw;
+        bad[26..28].copy_from_slice(&1u16.to_be_bytes());
+        assert!(!linux_ipv4_ingress(&bad, 1500));
+
+        for (src, dst) in [
+            ("[fd00::1]:50000", "[2001:db8::1]:53"),
+            ("198.18.0.1:50000", "224.0.0.251:5353"),
+            ("198.18.0.1:50000", "255.255.255.255:53"),
+            ("198.18.0.1:68", "192.0.2.1:67"),
+        ] {
+            let raw =
+                build_udp_packet(src.parse().unwrap(), dst.parse().unwrap(), b"hello").unwrap();
+            assert!(!linux_ipv4_ingress(&raw, 1500), "accepted {src} -> {dst}");
+        }
+    }
 
     #[tokio::test]
     async fn direct_udp_peer_applies_the_local_listener_policy() {
@@ -481,7 +585,10 @@ mod tests {
         );
         let local = Target::new("::ffff:127.0.0.1", 5353).unwrap();
         assert_eq!(
-            direct_udp_peer(&local, &outbounds).await.unwrap_err().kind(),
+            direct_udp_peer(&local, &outbounds)
+                .await
+                .unwrap_err()
+                .kind(),
             io::ErrorKind::PermissionDenied
         );
         let remote = Target::new("192.0.2.1", 5353).unwrap();

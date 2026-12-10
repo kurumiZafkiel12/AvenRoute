@@ -27,6 +27,13 @@ jobs:
         env:
           FEATURES: ${{ matrix.features }}
         run: cargo test --locked $FEATURES
+      - name: Test unprivileged Linux TUN in network namespaces
+        if: matrix.features == ''
+        timeout-minutes: 10
+        run: |
+          cargo build --locked
+          if [[ ! -c /dev/net/tun ]]; then sudo modprobe tun; fi
+          sudo bash tests/linux_tun.sh "$PWD/target/debug/AvenRoute" "$(id -u)" "$(id -g)"
 
   windows:
     runs-on: windows-latest

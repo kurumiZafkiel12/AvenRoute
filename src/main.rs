@@ -220,9 +220,15 @@ async fn main() -> Result<(), Box<dyn Error>> {
         Arc::clone(&health_check_reload),
     ));
 
+    let mut servers = JoinSet::new();
     if cfg.tun.enable {
         let tun_cfg = cfg.tun.clone();
         let tun_router = Arc::clone(&shared_router);
+        // A Linux helper may have installed capture routes; do not silently keep
+        // running other listeners when the TUN fails to attach or stops serving.
+        #[cfg(target_os = "linux")]
+        servers.spawn(async move { tun::start_tun(tun_cfg, tun_router).await });
+        #[cfg(not(target_os = "linux"))]
         tokio::spawn(async move {
             if let Err(err) = tun::start_tun(tun_cfg, tun_router).await {
                 eprintln!("[warn] TUN disabled: {err}");
@@ -230,7 +236,6 @@ async fn main() -> Result<(), Box<dyn Error>> {
         });
     }
 
-    let mut servers = JoinSet::new();
     if let Some(l) = dns_listener {
         let r = Arc::clone(&shared_router);
         servers.spawn(async move { l.serve(r).await });

@@ -63,6 +63,22 @@ A Wintun adapter can forward IPv4 and IPv6 TCP and UDP packets through the routi
 
 Enable `tun.sniff-tcp` to use HTTP/1 Host and TLS SNI for domain rules. The original destination and received bytes are preserved; an existing Fake-IP mapping takes priority.
 
+### Linux TUN (IPv4 only)
+
+```yaml
+tun:
+  enable: true
+  device: aven0
+  auto-route: false
+  dns-hijack: ['any:53', 'tcp://any:53']
+```
+
+An external privileged helper must create a persistent, single-queue layer-3 TUN named `tun.device` in the core's network namespace (for example, `ip tuntap add dev aven0 mode tun user <core-uid>`), assign its IPv4 address and MTU, and bring it up. The core needs read/write access to `/dev/net/tun` and permission to attach to that interface, but does not need root or capabilities. It uses the actual interface MTU; if `tun.mtu` is set it must match. MTU, interface name, and TUN configuration changes require a restart.
+
+The core prints `TUN <device>` to stdout once the packet device is ready. This is not a routing readiness signal. The helper owns route installation and cleanup, and must keep **all core egress** (including direct connections, proxy servers, DNS/bootstrap and health checks) off the capture route. `auto-route` has no effect. If the device cannot attach or its I/O fails, the Linux core exits so the helper can remove capture routes.
+
+IPv4 unicast TCP and UDP go through the existing routing rules, including Fake-IP and optional TCP sniffing. DNS hijack applies only to matching traffic actually routed into the TUN; enable/configure the built-in DNS resolver separately. Loopback DNS and encrypted DNS are not transparently intercepted by the example rules. DHCP, broadcast/multicast, LAN discovery/bridging, ICMP and IPv4 fragments are not supported. Keep LAN routes outside capture for normal LAN access. UDP replies larger than the interface MTU are dropped. Linux IPv6 is not supported by this data plane: the helper must decide whether to bypass or block IPv6, not route it into the TUN.
+
 ### Routing & Providers
 - **Rule Engine**: `DOMAIN` (O(1) hash map), `DOMAIN-SUFFIX` (reversed-label suffix trie), `DOMAIN-KEYWORD`, `DOMAIN-REGEX`, `IP-CIDR` / `IP-CIDR6` (with `no-resolve`), `DST-PORT`, `GEOIP` (MaxMind `Country.mmdb`), `RULE-SET`, and `MATCH`.
 - **Modes**: `rule`, `global`, `direct` (hot-switchable via Clash API).

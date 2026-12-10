@@ -46,18 +46,27 @@ pub(super) struct TcpLayer {
 }
 
 impl TcpLayer {
-    pub(super) fn new(address: Ipv4Addr, address_v6: Ipv6Addr, mtu: usize) -> Self {
+    pub(super) fn new(address: Ipv4Addr, address_v6: Option<Ipv6Addr>, mtu: usize) -> Self {
         let mut device = IpDevice::new(mtu);
         let mut config = Config::new(HardwareAddress::Ip);
         config.random_seed = rand::random();
         let mut iface = Interface::new(config, &mut device, Instant::now());
         iface.update_ip_addrs(|addresses| {
             addresses.push(Ipv4Cidr::new(address, 32).into()).unwrap();
-            addresses.push(Ipv6Cidr::new(address_v6, 128).into()).unwrap();
+            if let Some(address_v6) = address_v6 {
+                addresses
+                    .push(Ipv6Cidr::new(address_v6, 128).into())
+                    .unwrap();
+            }
         });
         iface.set_any_ip(true);
         iface.routes_mut().add_default_ipv4_route(address).unwrap();
-        iface.routes_mut().add_default_ipv6_route(address_v6).unwrap();
+        if let Some(address_v6) = address_v6 {
+            iface
+                .routes_mut()
+                .add_default_ipv6_route(address_v6)
+                .unwrap();
+        }
         Self {
             iface,
             device,
@@ -150,7 +159,7 @@ impl TcpLayer {
         }
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     pub(super) fn poll_delay(&mut self) -> Option<std::time::Duration> {
         self.iface
             .poll_delay(Instant::now(), &self.sockets)
@@ -232,7 +241,7 @@ mod tests {
     }
 
     async fn assert_relay(addr: Ipv4Addr, host: IpAddr, destination: SocketAddr) {
-        let mut layer = TcpLayer::new(addr, TUN_IPV6, 1500);
+        let mut layer = TcpLayer::new(addr, Some(TUN_IPV6), 1500);
         let mut device = IpDevice::new(1500);
         let mut iface = Interface::new(
             Config::new(HardwareAddress::Ip),
@@ -248,10 +257,7 @@ mod tests {
                 .unwrap();
         });
         iface.routes_mut().add_default_ipv4_route(addr).unwrap();
-        iface
-            .routes_mut()
-            .add_default_ipv6_route(TUN_IPV6)
-            .unwrap();
+        iface.routes_mut().add_default_ipv6_route(TUN_IPV6).unwrap();
         let mut sockets = SocketSet::new(Vec::new());
         let mut client = Socket::new(
             SocketBuffer::new(vec![0; 4096]),
