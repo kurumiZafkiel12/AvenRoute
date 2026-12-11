@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.5 Windows candidate
+
+- Install explicit IPv4 and IPv6 TUN routes in the Windows active store and remove owned routes on shutdown or setup failure.
+- Use GET for delay probes and report the specific stage when a probe times out.
+- Report the installed route count separately from adapter readiness.
+- Support orderly stop requests from the Windows desktop client and reduce the Wintun ring capacity to 4 MiB.
+
 ## 0.1.5-rc.1
 
 - Bring the shared Linux/Windows TUN data plane to a Windows-native candidate.

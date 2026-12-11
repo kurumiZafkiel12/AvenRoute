@@ -199,11 +199,17 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
     // Get a usable Wintun session before announcing listener readiness.
     #[cfg(windows)]
-    let prepared_tun = cfg
-        .tun
-        .enable
-        .then(|| tun::WindowsTun::open(&cfg.tun))
-        .transpose()?;
+    let prepared_tun = {
+        let override_enabled = std::env::var("AVENROUTE_TUN_ENABLE").ok();
+        let enabled = match override_enabled.as_deref() {
+            Some("1") => true,
+            Some("0") => false,
+            _ => cfg.tun.enable,
+        };
+        enabled
+            .then(|| tun::WindowsTun::open(&cfg.tun))
+            .transpose()?
+    };
 
     println!("AvenRoute {}", env!("CARGO_PKG_VERSION"));
     if let Some(l) = &socks_listener {
@@ -286,11 +292,31 @@ async fn main() -> Result<(), Box<dyn Error>> {
             Some(Err(error)) => Err(error.into()),
             None => Ok(()),
         },
-        result = tokio::signal::ctrl_c() => result.map_err(Into::into),
+        result = wait_for_shutdown() => result.map_err(Into::into),
     };
     // Dropping the TUN task wakes Wintun's blocking reader before runtime exit.
     servers.shutdown().await;
     result
+}
+
+async fn wait_for_shutdown() -> std::io::Result<()> {
+    #[cfg(windows)]
+    if let Some(path) = std::env::var_os("AVENROUTE_STOP_FILE") {
+        let path = std::path::PathBuf::from(path);
+        let mut interval = tokio::time::interval(std::time::Duration::from_millis(250));
+        return tokio::select! {
+            signal = tokio::signal::ctrl_c() => signal,
+            _ = async {
+                loop {
+                    interval.tick().await;
+                    if path.is_file() {
+                        break;
+                    }
+                }
+            } => Ok(()),
+        };
+    }
+    tokio::signal::ctrl_c().await
 }
 
 async fn run_health_checks(

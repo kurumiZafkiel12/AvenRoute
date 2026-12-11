@@ -736,11 +736,14 @@ impl OutboundManager {
         let deadline = Duration::from_millis(timeout_ms.clamp(200, 15_000));
         let start = Instant::now();
 
+        let mut stage = "opening proxy connection";
         let probe = async {
             let mut stream = self.connect(name, &target).await?;
             if use_tls {
+                stage = "negotiating TLS with the probe destination";
                 stream = tls::wrap_tls(stream, &host, false, &[]).await?;
             }
+            stage = "writing the HTTP probe";
 
             let host_header = if (use_tls && port == 443) || (!use_tls && port == 80) {
                 host.clone()
@@ -748,12 +751,13 @@ impl OutboundManager {
                 format!("{host}:{port}")
             };
             let req = format!(
-                "HEAD {path} HTTP/1.1\r\nHost: {host_header}\r\nUser-Agent: AvenRoute/{}\r\nConnection: close\r\n\r\n",
+                "GET {path} HTTP/1.1\r\nHost: {host_header}\r\nUser-Agent: AvenRoute/{}\r\nConnection: close\r\n\r\n",
                 env!("CARGO_PKG_VERSION")
             );
             stream.write_all(req.as_bytes()).await?;
             stream.flush().await?;
 
+            stage = "waiting for HTTP response from the probe destination";
             let mut buf = [0u8; 256];
             let mut used = 0;
             loop {
@@ -779,9 +783,12 @@ impl OutboundManager {
             Ok(())
         };
 
-        timeout(deadline, probe)
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "delay test timeout"))??;
+        timeout(deadline, probe).await.map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("delay probe timed out while {stage}"),
+            )
+        })??;
 
         let elapsed = start.elapsed().as_millis().min(u128::from(u16::MAX)) as u16;
         if let Ok(mut delays) = self.delays.write() {

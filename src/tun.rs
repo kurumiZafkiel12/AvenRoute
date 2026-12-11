@@ -177,6 +177,7 @@ fn ipv4_checksum(header: &[u8]) -> u16 {
 
 #[cfg(windows)]
 pub(crate) struct WindowsTun {
+    routes: WindowsRoutes,
     session: Arc<wintun::Session>,
     name: String,
     mtu: usize,
@@ -192,6 +193,7 @@ impl WindowsTun {
                 "invalid Windows TUN device name",
             ));
         }
+        let prefixes = windows_route_prefixes(cfg)?;
         let mtu = usize::from(cfg.mtu.unwrap_or(1500).clamp(1280, 1500));
         let path = std::env::current_exe()?.with_file_name("wintun.dll");
         if !path.is_file() {
@@ -253,17 +255,22 @@ impl WindowsTun {
                 ],
             )?;
         }
-        if cfg.auto_route {
-            eprintln!(
-                "[warn] Windows TUN ignores auto-route; configure capture routes and core egress externally"
-            );
-        }
         let session = adapter
-            .start_session(wintun::MAX_RING_CAPACITY)
+            .start_session(4 * 1024 * 1024)
             .map_err(|e| io::Error::other(format!("failed to start Wintun session: {e}")))?;
+        let name = adapter.get_name().map_err(io::Error::other)?;
+        let mut routes = WindowsRoutes {
+            index,
+            installed: Vec::new(),
+        };
+        for prefix in prefixes {
+            routes.update("add", prefix)?;
+            routes.installed.push(prefix);
+        }
         Ok(Self {
+            routes,
             session: Arc::new(session),
-            name: adapter.get_name().map_err(io::Error::other)?,
+            name,
             mtu,
         })
     }
@@ -274,8 +281,16 @@ impl WindowsTun {
         router: Arc<RwLock<Arc<Router>>>,
     ) -> io::Result<()> {
         use tokio::sync::mpsc;
-        let Self { session, name, mtu } = self;
+        let Self {
+            session,
+            name,
+            mtu,
+            routes,
+        } = self;
         let _session_guard = SessionGuard(Arc::clone(&session));
+        // Keep routes installed for exactly the lifetime of this data plane.
+        let routes = routes;
+        println!("TUN-ROUTES {}", routes.installed.len());
         let tcp = tcp::TcpLayer::new(Ipv4Addr::new(198, 18, 0, 1), Some(TUN_IPV6), mtu);
         println!("TUN {name} 198.18.0.1/16 {TUN_IPV6}");
 
@@ -310,6 +325,129 @@ impl WindowsTun {
             io::ErrorKind::UnexpectedEof,
             "Wintun packet stream closed",
         ))
+    }
+}
+
+#[cfg(windows)]
+fn windows_route_prefixes(cfg: &TunConfig) -> io::Result<std::collections::BTreeSet<ipnet::IpNet>> {
+    if !cfg.auto_route {
+        return Ok(Default::default());
+    }
+    let invalid = |message| io::Error::new(io::ErrorKind::InvalidInput, message);
+    if cfg.route_addresses.len() > 32 {
+        return Err(invalid(
+            "Windows TUN accepts at most 32 route-address entries",
+        ));
+    }
+    let reserved: [ipnet::IpNet; 7] = [
+        "0.0.0.0/8",
+        "127.0.0.0/8",
+        "169.254.0.0/16",
+        "224.0.0.0/3",
+        "::/127",
+        "fe80::/10",
+        "ff00::/8",
+    ]
+    .map(|prefix| prefix.parse().expect("valid reserved CIDR"));
+    let mut prefixes = std::collections::BTreeSet::new();
+    for route in &cfg.route_addresses {
+        let route = route.trunc();
+        if route.prefix_len() < 2
+            || reserved
+                .iter()
+                .any(|r| r.contains(&route.network()) || route.contains(&r.network()))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "Windows TUN route {route} overlaps a reserved range or is a default/split-default route"
+                ),
+            ));
+        }
+        prefixes.insert(route);
+    }
+    Ok(prefixes)
+}
+
+#[cfg(windows)]
+struct WindowsRoutes {
+    index: u32,
+    installed: Vec<ipnet::IpNet>,
+}
+
+#[cfg(windows)]
+impl WindowsRoutes {
+    fn update(&self, action: &str, route: ipnet::IpNet) -> io::Result<()> {
+        let (family, next_hop) = match route {
+            ipnet::IpNet::V4(_) => ("ipv4", "nexthop=0.0.0.0"),
+            ipnet::IpNet::V6(_) => ("ipv6", "nexthop=::"),
+        };
+        configure_wintun(
+            &format!("{action} route {route}"),
+            [
+                family,
+                action,
+                "route",
+                &format!("prefix={route}"),
+                &format!("interface={}", self.index),
+                next_hop,
+                "store=active",
+            ],
+        )
+    }
+}
+
+#[cfg(windows)]
+impl Drop for WindowsRoutes {
+    fn drop(&mut self) {
+        for &route in self.installed.iter().rev() {
+            if let Err(error) = self.update("delete", route) {
+                eprintln!("[warn] {error}");
+            }
+        }
+    }
+}
+
+#[cfg(all(windows, test))]
+mod windows_route_tests {
+    use super::*;
+
+    #[test]
+    fn canonicalizes_scoped_routes_and_ignores_disabled_routes() {
+        let mut cfg: TunConfig = serde_yaml::from_str(
+            "auto-route: true\nroute-address: [203.0.113.8/24, 203.0.113.0/24, '2001:db8::7/64']",
+        )
+        .unwrap();
+        assert_eq!(
+            windows_route_prefixes(&cfg)
+                .unwrap()
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            ["203.0.113.0/24", "2001:db8::/64"]
+        );
+        cfg.auto_route = false;
+        assert!(windows_route_prefixes(&cfg).unwrap().is_empty());
+    }
+
+    #[test]
+    fn rejects_default_and_reserved_destinations() {
+        for prefix in [
+            "0.0.0.0/0",
+            "128.0.0.0/1",
+            "::/0",
+            "127.0.0.1/32",
+            "fe80::/64",
+            "ff00::/8",
+        ] {
+            let cfg: TunConfig =
+                serde_yaml::from_str(&format!("auto-route: true\nroute-address: ['{prefix}']"))
+                    .unwrap();
+            assert_eq!(
+                windows_route_prefixes(&cfg).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
+        }
     }
 }
 

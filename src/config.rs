@@ -50,6 +50,8 @@ pub struct TunConfig {
     pub stack: Option<String>,
     #[serde(default, rename = "auto-route")]
     pub auto_route: bool,
+    #[serde(default, rename = "route-address")]
+    pub route_addresses: Vec<IpNet>,
     #[serde(default)]
     pub mtu: Option<u16>,
     #[serde(default, rename = "dns-hijack")]
