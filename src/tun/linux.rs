@@ -173,7 +173,7 @@ async fn transmit(fd: &AsyncFd<File>, packet: &[u8]) -> io::Result<()> {
     // A write is one full IP packet; never retry just the unwritten suffix.
     loop {
         match fd
-            .async_io(tokio::io::Interest::WRITABLE, |file| file.write(packet))
+            .async_io(tokio::io::Interest::WRITABLE, |mut file| file.write(packet))
             .await
         {
             Ok(len) if len == packet.len() => return Ok(()),
