@@ -176,129 +176,164 @@ fn ipv4_checksum(header: &[u8]) -> u16 {
 }
 
 #[cfg(windows)]
-pub async fn start_tun(cfg: TunConfig, router: Arc<RwLock<Arc<Router>>>) -> io::Result<()> {
-    use std::path::PathBuf;
-    use std::process::Command;
-    use tokio::sync::mpsc;
+pub(crate) struct WindowsTun {
+    session: Arc<wintun::Session>,
+    name: String,
+    mtu: usize,
+}
 
-    let dll_candidates = [
-        std::env::current_exe()
-            .ok()
-            .and_then(|p| p.parent().map(|d| d.join("wintun.dll"))),
-        Some(PathBuf::from("wintun.dll")),
-    ];
-    let dll_path = dll_candidates
-        .into_iter()
-        .flatten()
-        .find(|p| p.is_file())
-        .ok_or_else(|| {
-            io::Error::new(
+#[cfg(windows)]
+impl WindowsTun {
+    pub(crate) fn open(cfg: &TunConfig) -> io::Result<Self> {
+        let name = cfg.device.as_deref().unwrap_or("AvenRoute");
+        if name.trim().is_empty() || name.chars().any(char::is_control) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid Windows TUN device name",
+            ));
+        }
+        let mtu = usize::from(cfg.mtu.unwrap_or(1500).clamp(1280, 1500));
+        let path = std::env::current_exe()?.with_file_name("wintun.dll");
+        if !path.is_file() {
+            return Err(io::Error::new(
                 io::ErrorKind::NotFound,
-                "wintun.dll not found next to avenroute.exe; place wintun.dll (amd64) beside the binary and run as Administrator to enable TUN mode",
-            )
-        })?;
-
-    let wintun = unsafe {
-        wintun::load_from_path(&dll_path).map_err(|e| {
-            io::Error::new(
-                io::ErrorKind::Other,
-                format!("failed to load wintun.dll: {e}"),
-            )
-        })?
-    };
-    let dev_name = cfg.device.as_deref().unwrap_or("AvenRoute");
-    let adapter = wintun::Adapter::create(&wintun, dev_name, "AvenRoute TUN", None)
-        .map_err(|e| {
-            io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!("failed to create Wintun adapter `{dev_name}` (requires Administrator privileges): {e}"),
-            )
-        })?;
-
-    // Configure virtual interface IP (198.18.0.1/16) and verify exit status
-    let ip_status = Command::new("netsh")
-        .args([
-            "interface",
-            "ip",
-            "set",
-            "address",
-            &format!("name={dev_name}"),
-            "static",
-            "198.18.0.1",
-            "255.255.0.0",
-        ])
-        .status()
-        .map_err(|e| {
-            io::Error::new(
-                io::ErrorKind::Other,
-                format!("failed to run netsh to configure TUN IP: {e}"),
-            )
-        })?;
-    if !ip_status.success() {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!("netsh failed to assign IP to Wintun adapter `{dev_name}` (exit {ip_status})"),
-        ));
+                "wintun.dll not found next to AvenRoute.exe; place the official amd64 DLL beside the executable",
+            ));
+        }
+        // SAFETY: load the driver from the executable's directory explicitly.
+        let wintun = unsafe { wintun::load_from_path(&path) }
+            .map_err(|e| io::Error::other(format!("failed to load wintun.dll: {e}")))?;
+        let adapter =
+            wintun::Adapter::create(&wintun, name, "AvenRoute TUN", None).map_err(|e| {
+                io::Error::other(format!(
+                    "failed to create Wintun adapter {name:?} (run as Administrator): {e}"
+                ))
+            })?;
+        // The interface index targets our adapter even if Windows adjusts its name.
+        let index = adapter.get_adapter_index().map_err(io::Error::other)?;
+        let ipv4_name = format!("name={index}");
+        let interface = format!("interface={index}");
+        let ipv6_address = format!("address={TUN_IPV6}");
+        let interface_mtu = format!("mtu={mtu}");
+        configure_wintun(
+            "IPv4 address",
+            [
+                "ipv4",
+                "set",
+                "address",
+                &ipv4_name,
+                "source=static",
+                "address=198.18.0.1",
+                "mask=255.255.0.0",
+                "gateway=none",
+                "store=active",
+            ],
+        )?;
+        configure_wintun(
+            "IPv6 address",
+            [
+                "ipv6",
+                "add",
+                "address",
+                &interface,
+                &ipv6_address,
+                "store=active",
+            ],
+        )?;
+        for family in ["ipv4", "ipv6"] {
+            configure_wintun(
+                family,
+                [
+                    family,
+                    "set",
+                    "subinterface",
+                    &interface,
+                    &interface_mtu,
+                    "store=active",
+                ],
+            )?;
+        }
+        if cfg.auto_route {
+            eprintln!(
+                "[warn] Windows TUN ignores auto-route; configure capture routes and core egress externally"
+            );
+        }
+        let session = adapter
+            .start_session(wintun::MAX_RING_CAPACITY)
+            .map_err(|e| io::Error::other(format!("failed to start Wintun session: {e}")))?;
+        Ok(Self {
+            session: Arc::new(session),
+            name: adapter.get_name().map_err(io::Error::other)?,
+            mtu,
+        })
     }
 
-    let v6_address = format!("address={TUN_IPV6}");
-    let interface = format!("interface={dev_name}");
-    let status = Command::new("netsh")
-        .args([
-            "interface",
-            "ipv6",
-            "add",
-            "address",
-            &interface,
-            &v6_address,
-            "store=active",
-        ])
-        .status()?;
-    if !status.success() {
+    pub(crate) async fn serve(
+        self,
+        cfg: TunConfig,
+        router: Arc<RwLock<Arc<Router>>>,
+    ) -> io::Result<()> {
+        use tokio::sync::mpsc;
+        let Self { session, name, mtu } = self;
+        let _session_guard = SessionGuard(Arc::clone(&session));
+        let tcp = tcp::TcpLayer::new(Ipv4Addr::new(198, 18, 0, 1), Some(TUN_IPV6), mtu);
+        println!("TUN {name} 198.18.0.1/16 {TUN_IPV6}");
+
+        let (packet_tx, mut packet_rx) = mpsc::channel(256);
+        let recv_session = Arc::clone(&session);
+        let receive = tokio::task::spawn_blocking(move || -> io::Result<()> {
+            while !packet_tx.is_closed() {
+                let packet = recv_session
+                    .receive_blocking()
+                    .map_err(|e| io::Error::other(format!("Wintun receive failed: {e}")))?;
+                match packet_tx.try_reserve() {
+                    Ok(permit) => permit.send(packet.bytes().to_vec()),
+                    Err(mpsc::error::TrySendError::Full(_)) => {}
+                    Err(mpsc::error::TrySendError::Closed(_)) => break,
+                }
+            }
+            Ok(())
+        });
+
+        run_data_plane(
+            cfg,
+            router,
+            tcp,
+            mtu,
+            false,
+            |cx| packet_rx.poll_recv(cx).map(Ok),
+            move |raw| send_packet(&session, &raw),
+        )
+        .await?;
+        receive.await??;
+        Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "Wintun packet stream closed",
+        ))
+    }
+}
+
+#[cfg(windows)]
+fn configure_wintun<const N: usize>(operation: &str, args: [&str; N]) -> io::Result<()> {
+    use std::os::windows::process::CommandExt;
+    let system_root = std::env::var_os("SystemRoot").ok_or_else(|| {
+        io::Error::new(io::ErrorKind::NotFound, "Windows SystemRoot is unavailable")
+    })?;
+    let command = std::path::PathBuf::from(system_root)
+        .join("System32")
+        .join("netsh.exe");
+    let output = std::process::Command::new(command)
+        .arg("interface")
+        .args(args)
+        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+        .output()?;
+    if !output.status.success() {
         return Err(io::Error::other(format!(
-            "netsh failed to assign IPv6 to Wintun adapter `{dev_name}` (exit {status})"
+            "Wintun {operation} configuration failed ({})",
+            output.status
         )));
     }
-    if cfg.auto_route {
-        eprintln!("[warn] TUN auto-route is not implemented; configure routes explicitly");
-    }
-
-    let session = Arc::new(
-        adapter
-            .start_session(wintun::MAX_RING_CAPACITY)
-            .map_err(|e| {
-                io::Error::new(io::ErrorKind::Other, format!("wintun start_session: {e}"))
-            })?,
-    );
-    let _session_guard = SessionGuard(Arc::clone(&session));
-    let mtu = usize::from(cfg.mtu.unwrap_or(1500).clamp(1280, 1500));
-    let tcp = tcp::TcpLayer::new(Ipv4Addr::new(198, 18, 0, 1), Some(TUN_IPV6), mtu);
-    println!("TUN {dev_name} 198.18.0.1/16 {TUN_IPV6}");
-
-    let (packet_tx, mut packet_rx) = mpsc::channel(256);
-    let recv_session = Arc::clone(&session);
-    let receive = tokio::task::spawn_blocking(move || -> io::Result<()> {
-        while !packet_tx.is_closed() {
-            let packet = recv_session.receive_blocking().map_err(io::Error::other)?;
-            match packet_tx.try_reserve() {
-                Ok(permit) => permit.send(packet.bytes().to_vec()),
-                Err(mpsc::error::TrySendError::Full(_)) => {}
-                Err(mpsc::error::TrySendError::Closed(_)) => break,
-            }
-        }
-        Ok(())
-    });
-
-    run_data_plane(
-        cfg,
-        router,
-        tcp,
-        None,
-        |cx| packet_rx.poll_recv(cx).map(|packet| Ok(packet)),
-        move |raw| send_packet(&session, &raw),
-    )
-    .await?;
-    receive.await?
+    Ok(())
 }
 
 /// Shared Wintun/Linux forwarding. Only device I/O and link setup differ.
@@ -307,7 +342,8 @@ async fn run_data_plane(
     cfg: TunConfig,
     router: Arc<RwLock<Arc<Router>>>,
     mut tcp: tcp::TcpLayer,
-    ipv4_mtu: Option<usize>,
+    mtu: usize,
+    linux_ipv4_only: bool,
     mut receive: impl FnMut(&mut std::task::Context<'_>) -> std::task::Poll<io::Result<Option<Vec<u8>>>>,
     send: impl Fn(Vec<u8>) + Clone + Send + Sync + 'static,
 ) -> io::Result<()> {
@@ -374,7 +410,7 @@ async fn run_data_plane(
             Poll::Pending::<Option<Vec<u8>>>
         }) => packet,
     } {
-        if ipv4_mtu.is_some_and(|mtu| !linux_ipv4_ingress(&packet, mtu)) {
+        if packet.len() > mtu || (linux_ipv4_only && !linux_ipv4_ingress(&packet, mtu)) {
             continue;
         }
         // The TCP path validates the entire packet before giving it to smoltcp.
@@ -404,7 +440,7 @@ async fn run_data_plane(
             let payload = &packet[payload];
             if hijack {
                 if let Some(reply) = crate::dns::listener_reply(&router, payload).await
-                    && let Some(raw) = udp_reply(destination, source, &reply, ipv4_mtu)
+                    && let Some(raw) = udp_reply(destination, source, &reply, mtu)
                 {
                     send(raw);
                 }
@@ -445,7 +481,7 @@ async fn run_data_plane(
                         {
                             return false;
                         }
-                        if let Some(raw) = udp_reply(destination, source, reply, ipv4_mtu) {
+                        if let Some(raw) = udp_reply(destination, source, reply, mtu) {
                             send(raw);
                         }
                         true
@@ -454,7 +490,7 @@ async fn run_data_plane(
                 }
                 Err(_) => return,
             };
-            if let Some(raw) = udp_reply(destination, source, &reply, ipv4_mtu) {
+            if let Some(raw) = udp_reply(destination, source, &reply, mtu) {
                 send(raw);
             }
         });
@@ -502,9 +538,10 @@ fn udp_reply(
     source: SocketAddr,
     destination: SocketAddr,
     payload: &[u8],
-    ipv4_mtu: Option<usize>,
+    mtu: usize,
 ) -> Option<Vec<u8>> {
-    if ipv4_mtu.is_some_and(|mtu| payload.len() > mtu - 28) {
+    let header = if source.is_ipv4() { 28 } else { 48 };
+    if payload.len() > mtu.saturating_sub(header) {
         return None;
     }
     build_udp_packet(source, destination, payload)
@@ -546,6 +583,25 @@ async fn direct_udp_peer(target: &Target, outbounds: &OutboundManager) -> io::Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn shared_udp_reply_respects_interface_mtu_for_both_ip_versions() {
+        for (src, dst, header) in [
+            ("192.0.2.1:53", "198.18.0.1:50500", 28),
+            ("[2001:db8::1]:53", "[fd00::1]:50500", 48),
+        ] {
+            let src = src.parse().unwrap();
+            let dst = dst.parse().unwrap();
+            assert_eq!(
+                udp_reply(src, dst, &vec![0; 1280 - header], 1280)
+                    .unwrap()
+                    .len(),
+                1280
+            );
+            assert!(udp_reply(src, dst, &vec![0; 1281 - header], 1280).is_none());
+        }
+    }
 
     #[test]
     fn linux_ingress_accepts_only_supported_ipv4_packets() {

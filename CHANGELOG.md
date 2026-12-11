@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.5-rc.1
+
+- Bring the shared Linux/Windows TUN data plane to a Windows-native candidate.
+- Windows waits for Wintun setup before advertising readiness and exits if the capture session fails. Adapter operations use its numeric interface index and an active-only address and MTU configuration.
+- Apply the effective MTU to both Windows IP families and bound UDP replies to it. Capture routes and core egress remain externally managed.
+
 ## 0.1.4
 
 - Carry forward the XHTTP, encrypted DNS, VMess UDP and Mux.Cool, and REALITY profiles from 0.1.3-rc.3.

@@ -51,7 +51,8 @@ pub async fn start_tun(cfg: TunConfig, router: Arc<RwLock<Arc<Router>>>) -> io::
             cfg,
             router,
             tcp,
-            Some(mtu),
+            mtu,
+            true,
             |cx| receive(&fd, cx, &mut buffer),
             move |raw| {
                 // Bound the queue. TCP can retransmit; UDP is best-effort.

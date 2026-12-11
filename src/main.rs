@@ -197,6 +197,14 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let auth: Arc<[AuthCredential]> = cfg.authentication.into();
     let slots = Arc::new(Semaphore::new(cfg.max_connections));
 
+    // Get a usable Wintun session before announcing listener readiness.
+    #[cfg(windows)]
+    let prepared_tun = cfg
+        .tun
+        .enable
+        .then(|| tun::WindowsTun::open(&cfg.tun))
+        .transpose()?;
+
     println!("AvenRoute {}", env!("CARGO_PKG_VERSION"));
     if let Some(l) = &socks_listener {
         println!("SOCKS5 {}", l.local_addr()?);
@@ -221,19 +229,13 @@ async fn main() -> Result<(), Box<dyn Error>> {
     ));
 
     let mut servers = JoinSet::new();
+    #[cfg(windows)]
+    if let Some(tun) = prepared_tun {
+        servers.spawn(tun.serve(cfg.tun.clone(), Arc::clone(&shared_router)));
+    }
+    #[cfg(not(windows))]
     if cfg.tun.enable {
-        let tun_cfg = cfg.tun.clone();
-        let tun_router = Arc::clone(&shared_router);
-        // A Linux helper may have installed capture routes; do not silently keep
-        // running other listeners when the TUN fails to attach or stops serving.
-        #[cfg(target_os = "linux")]
-        servers.spawn(async move { tun::start_tun(tun_cfg, tun_router).await });
-        #[cfg(not(target_os = "linux"))]
-        tokio::spawn(async move {
-            if let Err(err) = tun::start_tun(tun_cfg, tun_router).await {
-                eprintln!("[warn] TUN disabled: {err}");
-            }
-        });
+        servers.spawn(tun::start_tun(cfg.tun.clone(), Arc::clone(&shared_router)));
     }
 
     if let Some(l) = dns_listener {
@@ -278,18 +280,17 @@ async fn main() -> Result<(), Box<dyn Error>> {
         servers.spawn(async move { api::serve(l, state).await });
     }
 
-    tokio::select! {
-        res = servers.join_next() => {
-            if let Some(joined) = res {
-                joined??;
-            }
-        }
-        res = tokio::signal::ctrl_c() => {
-            res?;
-        }
-    }
-
-    Ok(())
+    let result: Result<(), Box<dyn Error>> = tokio::select! {
+        result = servers.join_next() => match result {
+            Some(Ok(result)) => result.map_err(Into::into),
+            Some(Err(error)) => Err(error.into()),
+            None => Ok(()),
+        },
+        result = tokio::signal::ctrl_c() => result.map_err(Into::into),
+    };
+    // Dropping the TUN task wakes Wintun's blocking reader before runtime exit.
+    servers.shutdown().await;
+    result
 }
 
 async fn run_health_checks(

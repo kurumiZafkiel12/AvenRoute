@@ -2,7 +2,7 @@ name: build
 
 on:
   push:
-    branches: [main, 'release/**', 'fix/linux-tun']
+    branches: [main, 'release/**', 'fix/linux-tun', 'fix/windows-tun-native']
     tags: ['v*']
   pull_request:
     branches: [main]
@@ -47,6 +47,7 @@ jobs:
       - run: cargo test --locked
       - run: cargo build --locked --release
       - run: python tests/smoke.py target/release/AvenRoute.exe
+      - run: python tests/windows_tun_startup.py target/release/AvenRoute.exe
       - name: Package verified executable
         shell: pwsh
         env:

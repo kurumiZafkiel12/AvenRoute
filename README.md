@@ -63,6 +63,8 @@ A Wintun adapter can forward IPv4 and IPv6 TCP and UDP packets through the routi
 
 Enable `tun.sniff-tcp` to use HTTP/1 Host and TLS SNI for domain rules. The original destination and received bytes are preserved; an existing Fake-IP mapping takes priority.
 
+When Windows TUN is enabled explicitly, adapter or session setup failure is fatal and listener readiness is withheld. The core only loads Wintun from alongside its executable. Windows uses the same effective MTU on both IP families and the in-process TCP stack (default 1500; configured values are clamped to 1280–1500). For a portable TUN trial use the bundled signed amd64 driver and keep the physical route for all core egress. Without TUN configured, the executable runs as a regular proxy without requiring an administrator.
+
 ### Linux TUN (IPv4 only)
 
 ```yaml
