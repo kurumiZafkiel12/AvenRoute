@@ -4,6 +4,19 @@ use outbound::{
 };
 use serde::Deserialize;
 use std::{
+    collections::BTreeMap,
+    net::ToSocketAddrs,
+    path::{Path, PathBuf},
+};
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Provider {
+    r#type: String,
+    format: String,
+    behavior: String,
+    path: PathBuf,
+}
+use std::{
     io,
     net::{IpAddr, SocketAddr},
     sync::Arc,
@@ -41,18 +54,39 @@ struct Config {
     #[serde(default)]
     proxies: Vec<Node>,
     rules: Vec<String>,
+    max_connections: Option<usize>,
+    #[serde(default)]
+    rule_providers: BTreeMap<String, Provider>,
+    #[serde(default)]
+    sniff_tcp: bool,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Node {
     name: String,
     r#type: String,
+    #[serde(deserialize_with = "resolve_node")]
     server: IpAddr,
     port: u16,
     cipher: String,
     password: String,
 }
+fn resolve_node<'de, D: serde::Deserializer<'de>>(d: D) -> Result<IpAddr, D::Error> {
+    let name = String::deserialize(d)?;
+    if let Ok(ip) = name.parse() {
+        return Ok(ip);
+    }
+    let host = target::normalize_domain(&name)
+        .ok_or_else(|| serde::de::Error::custom("invalid node host"))?;
+    (host.as_str(), 0)
+        .to_socket_addrs()
+        .map_err(serde::de::Error::custom)?
+        .map(|s| s.ip())
+        .find(IpAddr::is_ipv4)
+        .ok_or_else(|| serde::de::Error::custom("node has no IPv4 address"))
+}
 enum Match {
+    Mrs(Arc<mrs::Set>),
     All,
     Domain(String),
     Suffix(String),
@@ -60,6 +94,7 @@ enum Match {
     Port(u16),
 }
 struct Policy {
+    sniff: bool,
     nodes: Vec<Node>,
     rules: Vec<(Match, String)>,
 }
@@ -70,7 +105,26 @@ fn bad() -> io::Error {
     )
 }
 impl Policy {
-    fn compile(cfg: Config) -> io::Result<Self> {
+    fn compile(cfg: Config, base: &Path) -> io::Result<Self> {
+        let mut providers = BTreeMap::new();
+        let mut remaining = 8usize << 20;
+        for (key, provider) in cfg.rule_providers {
+            if provider.r#type != "file" || provider.format != "mrs" {
+                return Err(bad());
+            }
+            let file = std::fs::File::open(base.join(provider.path))?;
+            if !file.metadata()?.is_file() {
+                return Err(bad());
+            }
+            let mut data = Vec::new();
+            std::io::Read::read_to_end(
+                &mut std::io::Read::take(file, remaining as u64 + 1),
+                &mut data,
+            )?;
+            remaining = remaining.checked_sub(data.len()).ok_or_else(bad)?;
+            let set = mrs::Set::read(&data, &provider.behavior)?;
+            providers.insert(key, Arc::new(set));
+        }
         for (i, n) in cfg.proxies.iter().enumerate() {
             if n.r#type != "ss"
                 || n.name.is_empty()
@@ -98,6 +152,10 @@ impl Policy {
         let mut rules = vec![];
         for raw in cfg.rules {
             let parts = raw.split(',').map(str::trim).collect::<Vec<_>>();
+            let parts = match parts.as_slice() {
+                ["RULE-SET" | "IP-CIDR" | "IP-CIDR6", _, _, "no-resolve"] => &parts[..3],
+                p => p,
+            };
             let (action, parts) = parts.split_last().ok_or_else(bad)?;
             if !matches!(*action, "DIRECT" | "REJECT")
                 && !cfg.proxies.iter().any(|n| n.name == *action)
@@ -105,6 +163,7 @@ impl Policy {
                 return Err(bad());
             }
             let cond = match parts {
+                ["RULE-SET", key] => Match::Mrs(providers.get(*key).ok_or_else(bad)?.clone()),
                 ["MATCH"] => Match::All,
                 ["DOMAIN", d] => Match::Domain(target::normalize_domain(d).ok_or_else(bad)?),
                 ["DOMAIN-SUFFIX", d] => Match::Suffix(target::normalize_domain(d).ok_or_else(bad)?),
@@ -118,17 +177,21 @@ impl Policy {
             return Err(bad());
         }
         Ok(Self {
+            sniff: cfg.sniff_tcp,
             nodes: cfg.proxies,
             rules,
         })
     }
-    fn select(&self, t: &Target) -> &str {
+    fn select(&self, t: &Target, hint: Option<&str>) -> &str {
+        let domain = t.domain_name().or(hint);
         for (m, a) in &self.rules {
             if match m {
                 Match::All => true,
-                Match::Domain(d) => t.domain_name() == Some(d),
-                Match::Suffix(d) => t
-                    .domain_name()
+                Match::Mrs(set) => {
+                    domain.is_some_and(|d| set.domain(d)) || t.ip().is_some_and(|ip| set.ip(ip))
+                }
+                Match::Domain(d) => domain == Some(d),
+                Match::Suffix(d) => domain
                     .is_some_and(|h| h == d || h.strip_suffix(d).is_some_and(|p| p.ends_with('.'))),
                 Match::Net(n) => t.ip().is_some_and(|ip| n.contains(&ip)),
                 Match::Port(p) => t.port() == *p,
@@ -138,8 +201,8 @@ impl Policy {
         }
         "REJECT"
     }
-    async fn open(&self, t: &Target) -> io::Result<BoxStream> {
-        let a = self.select(t);
+    async fn open(&self, t: &Target, hint: Option<&str>) -> io::Result<BoxStream> {
+        let a = self.select(t, hint);
         if a == "DIRECT" {
             return Ok(Box::new(
                 TcpStream::connect((t.dns_name(), t.port())).await?,
@@ -209,15 +272,113 @@ async fn handshake(s: &mut TcpStream, input: Input) -> io::Result<(Target, bool)
         Err(bad())
     }
 }
+// A hint is only for routing. Keep the original socket destination and replay all bytes.
+fn name_hint(mut bytes: &[u8]) -> Option<String> {
+    fn block<'a>(s: &mut &'a [u8], width: usize) -> Option<&'a [u8]> {
+        let len = s
+            .split_off(..width)?
+            .iter()
+            .fold(0usize, |n, b| n * 256 + usize::from(*b));
+        s.split_off(..len)
+    }
+    if bytes.first() != Some(&22) {
+        let end = bytes.windows(4).position(|p| p == b"\r\n\r\n")?;
+        let mut fields = std::str::from_utf8(bytes.get(..end)?).ok()?.split("\r\n");
+        if !fields.next()?.ends_with(" HTTP/1.1") {
+            return None;
+        }
+        let mut hosts = fields
+            .filter_map(|f| f.split_once(':'))
+            .filter(|(k, _)| k.eq_ignore_ascii_case("host"));
+        let value = hosts.next()?.1.trim();
+        if hosts.next().is_some() {
+            return None;
+        }
+        let host = value.split_once(':').map_or(value, |p| p.0);
+        return target::normalize_domain(host);
+    }
+    bytes.split_off(..3)?;
+    let mut record = block(&mut bytes, 2)?;
+    if record.split_off_first()? != &1 {
+        return None;
+    }
+    let mut hello = block(&mut record, 3)?;
+    hello.split_off(..34)?;
+    block(&mut hello, 1)?;
+    block(&mut hello, 2)?;
+    block(&mut hello, 1)?;
+    let mut extensions = block(&mut hello, 2)?;
+    while !extensions.is_empty() {
+        let typ = extensions.split_off(..2)?;
+        let mut value = block(&mut extensions, 2)?;
+        if typ == [0, 0] {
+            let mut names = block(&mut value, 2)?;
+            if names.split_off_first()? != &0 {
+                return None;
+            }
+            return target::normalize_domain(std::str::from_utf8(block(&mut names, 2)?).ok()?);
+        }
+    }
+    None
+}
+
+async fn sniff(s: &mut TcpStream, data: &mut Vec<u8>) -> io::Result<Option<String>> {
+    let mut chunk = [0u8; 1024];
+    while data.len() < 8192 {
+        let n = s.read(&mut chunk).await?;
+        if n == 0 {
+            break;
+        }
+        data.extend_from_slice(&chunk[..n]);
+        if data.first() == Some(&22) {
+            if data.len() < 5
+                || data.len() < 5 + usize::from(u16::from_be_bytes([data[3], data[4]]))
+            {
+                continue;
+            }
+        } else if !data[0].is_ascii_uppercase() || data.windows(4).any(|w| w == b"\r\n\r\n") {
+            return Ok(name_hint(data));
+        } else {
+            continue;
+        }
+        return Ok(name_hint(data));
+    }
+    Ok(None)
+}
+
+#[test]
+fn domain_hints() {
+    assert_eq!(
+        name_hint(b"GET / HTTP/1.1\r\nHost: Example.com:80\r\n\r\n").as_deref(),
+        Some("example.com")
+    );
+    let mut h = vec![22, 3, 1, 0, 67, 1, 0, 0, 63];
+    h.extend([0; 34]);
+    h.extend(b"\0\0\x02\x13\x01\x01\0\0\x14\0\0\0\x10\0\x0e\0\0\x0bexample.com");
+    assert_eq!(name_hint(&h).as_deref(), Some("example.com"));
+    for i in 0..h.len() {
+        assert!(name_hint(&h[..i]).is_none());
+    }
+}
+
 async fn relay(mut s: TcpStream, input: Input, p: &Policy) -> io::Result<()> {
     if input == Input::Redir {
         let target = redir::original(&s)?;
-        let mut peer = timeout(Duration::from_secs(10), p.open(&target)).await??;
+        let mut data = Vec::new();
+        let hint = if p.sniff {
+            timeout(Duration::from_millis(300), sniff(&mut s, &mut data))
+                .await
+                .unwrap_or(Ok(None))?
+        } else {
+            None
+        };
+        let mut peer = timeout(Duration::from_secs(10), p.open(&target, hint.as_deref())).await??;
+        peer.write_all(&data).await?;
         tokio::io::copy_bidirectional(&mut s, &mut peer).await?;
         return Ok(());
     }
     let (t, socks) = timeout(Duration::from_secs(10), handshake(&mut s, input)).await??;
-    let result = timeout(Duration::from_secs(10), p.open(&t))
+    let result = timeout(Duration::from_secs(10), p.open(&t, None))
         .await
         .map_err(io::Error::from)
         .and_then(|r| r);
@@ -253,7 +414,14 @@ async fn main() -> io::Result<()> {
         (cfg.mixed_port, Input::Mixed),
         (cfg.redir_port, Input::Redir),
     ];
-    let policy = Arc::new(Policy::compile(cfg)?);
+    let limit = cfg.max_connections.unwrap_or(128);
+    if !(1..=4096).contains(&limit) {
+        return Err(bad());
+    }
+    let policy = Arc::new(Policy::compile(
+        cfg,
+        Path::new(path).parent().ok_or_else(bad)?,
+    )?);
     if inputs.iter().all(|(p, _)| p.is_none()) || inputs.iter().any(|(p, _)| *p == Some(0)) {
         return Err(bad());
     }
@@ -263,22 +431,25 @@ async fn main() -> io::Result<()> {
             "redir-port requires Linux",
         ));
     }
-    if mode == "--firewall" {
+    let firewall = || -> io::Result<()> {
         println!("{}", inputs[2].0.ok_or_else(bad)?);
         for n in &policy.nodes {
             if n.server.is_ipv4() {
                 println!("{}", n.server)
             }
         }
-        return Ok(());
+        Ok(())
+    };
+    if mode == "--firewall" {
+        return firewall();
     }
     if mode == "--check" {
         return Ok(());
     }
-    if mode != "-f" {
+    if mode != "-f" && mode != "--lan" {
         return Err(bad());
     }
-    let cap = Arc::new(tokio::sync::Semaphore::new(128));
+    let cap = Arc::new(tokio::sync::Semaphore::new(limit));
     let mut jobs = tokio::task::JoinSet::new();
     for (port, input) in inputs {
         let Some(port) = port else { continue };
@@ -312,6 +483,11 @@ async fn main() -> io::Result<()> {
             }
         });
     }
+    if mode == "--lan" {
+        firewall()?;
+        println!("READY");
+        std::io::Write::flush(&mut std::io::stdout())?;
+    }
     jobs.join_next().await.ok_or_else(bad)??
 }
 #[cfg(test)]
@@ -324,6 +500,7 @@ mod policy_tests {
                 "rules: ['DOMAIN-SUFFIX,test,REJECT','IP-CIDR,192.0.2.0/24,REJECT','MATCH,DIRECT']",
             )
             .unwrap(),
+            Path::new("."),
         )
         .unwrap();
         for (h, a) in [
@@ -331,7 +508,7 @@ mod policy_tests {
             ("192.0.2.1", "REJECT"),
             ("atest", "DIRECT"),
         ] {
-            assert_eq!(p.select(&Target::new(h, 80).unwrap()), a)
+            assert_eq!(p.select(&Target::new(h, 80).unwrap(), None), a)
         }
     }
 }
