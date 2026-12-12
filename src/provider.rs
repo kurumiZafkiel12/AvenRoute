@@ -142,7 +142,7 @@ pub(crate) async fn load_all_with_work(
         .run(|| {
             reqwest::Client::builder()
                 .timeout(PROVIDER_TIMEOUT)
-                .user_agent("AvenRoute/0.1.9 (Mihomo/sing-box compatible)")
+                .user_agent(concat!("AvenRoute/", env!("CARGO_PKG_VERSION"), " (Mihomo/sing-box compatible)"))
                 .build()
                 .map_err(io::Error::other)
         })

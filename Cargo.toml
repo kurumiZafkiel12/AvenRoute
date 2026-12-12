@@ -1,12 +1,16 @@
 [package]
 name = "avenroute"
-version = "0.1.9"
+version = "0.2.0"
 edition = "2024"
 description = "A pure-Rust proxy core with Mihomo YAML import, multi-protocol outbounds, routing, DNS, and Clash API"
 
 [[bin]]
 name = "AvenRoute"
 path = "src/main.rs"
+
+[[example]]
+name = "relay_profile"
+required-features = ["full"]
 
 [features]
 default = ["full"]
