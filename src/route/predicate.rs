@@ -4,6 +4,7 @@ use std::path::Path;
 
 #[derive(Default)]
 pub(crate) struct Sites {
+    cache: std::cell::RefCell<HashMap<String, Option<Arc<DomainSet>>>>,
     explicit: Option<GeoSite>,
     providers: HashMap<String, DomainSet>,
     fallback: Option<GeoSite>,
@@ -48,12 +49,21 @@ impl Sites {
         }
         let fallback = GeoSite::load(&dir.join("geosite.dat")).ok();
         Self {
+            cache: Default::default(),
             explicit,
             providers,
             fallback,
         }
     }
-    fn select(&self, code: &str) -> Option<DomainSet> {
+    #[cfg(test)]
+    pub(super) fn check_cache(&self) {
+        assert!(Arc::ptr_eq(&self.select("cn").unwrap(), &self.select("cn").unwrap()));
+    }
+    fn select(&self, code: &str) -> Option<Arc<DomainSet>> {
+        self.cache.borrow_mut().entry(code.to_owned())
+            .or_insert_with(|| self.build(code).map(Arc::new)).clone()
+    }
+    fn build(&self, code: &str) -> Option<DomainSet> {
         self.explicit
             .as_ref()
             .and_then(|db| db.select(code))
@@ -81,7 +91,7 @@ pub(super) enum Predicate {
     Port(u16),
     Net(IpNet, bool),
     Country(String, bool),
-    Site(DomainSet),
+    Site(Arc<DomainSet>),
     Domain(String, bool),
     Keyword(String),
     Regex(Regex),

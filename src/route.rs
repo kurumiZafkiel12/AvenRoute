@@ -686,7 +686,9 @@ mod tests {
             RawRule::Mihomo("AND,((NETWORK,UDP),(OR,((DST-PORT,443),(NOT,((DST-PORT,80)))))),REJECT".into()),
             RawRule::Mihomo("MATCH,Proxy".into())];
         let make=|sites| Router::new(rules.clone(),&HashMap::new(),"DIRECT".into(),"DIRECT".into(),RouteMode::Rule,out.clone(),Arc::new(GeoIpDb::load(None,None)),false,sites).unwrap();
-        let router=make(Sites::fixture(&file));
+        let sites=Sites::fixture(&file);
+        sites.check_cache();
+        let router=make(sites);
         let host=Target::new("www.baidu.test",443).unwrap();
         assert_eq!(router.decide(&host).await.0,"DIRECT");
         let other=Target::new("unknown.invalid",443).unwrap();
