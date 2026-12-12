@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::future::Future;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -28,7 +28,7 @@ const DNS_TIMEOUT: Duration = Duration::from_secs(4);
 const CACHE_TTL: Duration = Duration::from_secs(120);
 
 const FAKE_TTL: u32 = 60;
-const MAX_FAKE_OFFSET: u32 = 65_535;
+const FAKE_LEASE: Duration = Duration::from_secs(FAKE_TTL as u64);
 const MAX_PACKET: usize = u16::MAX as usize;
 
 enum Upstream {
@@ -123,8 +123,11 @@ struct CacheEntry {
 struct FakeIpPool {
     network: Ipv4Net,
     next_offset: u32,
-    domain_to_ip: HashMap<String, Ipv4Addr>,
-    ip_to_domain: HashMap<Ipv4Addr, String>,
+    domain_to_ip: HashMap<Arc<str>, Ipv4Addr>,
+    ip_to_domain: HashMap<Ipv4Addr, (Arc<str>, Instant)>,
+    // One entry per address, even when an active domain is queried repeatedly.
+    leases: BTreeSet<(Instant, Ipv4Addr)>,
+    last_warning: Option<Instant>,
 }
 
 impl FakeIpPool {
@@ -134,31 +137,61 @@ impl FakeIpPool {
             next_offset: 2,
             domain_to_ip: HashMap::new(),
             ip_to_domain: HashMap::new(),
+            leases: BTreeSet::new(),
+            last_warning: None,
         }
+    }
+
+    fn touch(&mut self, ip: Ipv4Addr, now: Instant) -> Option<&str> {
+        let (name, last) = self.ip_to_domain.get_mut(&ip)?;
+        self.leases.remove(&(*last, ip));
+        *last = now;
+        self.leases.insert((now, ip));
+        Some(name)
     }
 
     fn assign(&mut self, domain: &str) -> Option<Ipv4Addr> {
+        self.assign_at(domain, Instant::now())
+    }
+
+    fn assign_at(&mut self, domain: &str, now: Instant) -> Option<Ipv4Addr> {
         if let Some(&ip) = self.domain_to_ip.get(domain) {
+            self.touch(ip, now)?;
             return Some(ip);
         }
+        // fake_range bounds the entire network to 198.18.0.0/15. Reserve
+        // the network, gateway and broadcast addresses, including on /30.
         let base = u32::from(self.network.network());
-        let last = u32::from(self.network.broadcast()) - base - 1;
-        // Never reassign an address: a client might still dial a cached Fake-IP.
-        if self.next_offset > last.min(MAX_FAKE_OFFSET) {
-            return None;
-        }
-        let ip = Ipv4Addr::from(base + self.next_offset);
-        self.next_offset += 1;
-        self.ip_to_domain.insert(ip, domain.to_owned());
-        self.domain_to_ip.insert(domain.to_owned(), ip);
+        let ip = if self.next_offset < u32::from(self.network.broadcast()) - base {
+            let ip = Ipv4Addr::from(base + self.next_offset);
+            self.next_offset += 1;
+            ip
+        } else {
+            let &(last, ip) = self.leases.first()?;
+            // Reusing an unexpired address can route a cached connection to
+            // another domain. Only evict after a full TTL of inactivity.
+            if now.duration_since(last) < FAKE_LEASE {
+                if self.last_warning.is_none_or(|t| now.duration_since(t) >= FAKE_LEASE) {
+                    self.last_warning = Some(now);
+                    eprintln!("[warn] Fake-IP pool {} exhausted: all leases active; returning SERVFAIL", self.network);
+                }
+                return None;
+            }
+            self.leases.remove(&(last, ip));
+            let (old, _) = self.ip_to_domain.remove(&ip)?;
+            self.domain_to_ip.remove(&old);
+            ip
+        };
+        let name: Arc<str> = Arc::from(domain);
+        self.ip_to_domain.insert(ip, (name.clone(), now));
+        self.domain_to_ip.insert(name, ip);
+        self.leases.insert((now, ip));
         Some(ip)
     }
 
-    fn lookup(&self, ip: IpAddr) -> Option<String> {
-        match ip {
-            IpAddr::V4(v4) => self.ip_to_domain.get(&v4).cloned(),
-            IpAddr::V6(_) => None,
-        }
+    fn lookup(&mut self, ip: IpAddr) -> Option<String> {
+        let IpAddr::V4(v4) = ip else { return None };
+        self.touch(v4, Instant::now()).map(str::to_owned)
     }
 }
 
@@ -404,7 +437,7 @@ impl DnsResolver {
     pub fn lookup_fake_ip(&self, ip: IpAddr) -> Option<String> {
         self.fake_ip
             .as_ref()?
-            .read()
+            .write()
             .ok()?
             .lookup(ip.to_canonical())
     }
@@ -1366,6 +1399,41 @@ nameserver-policy:
         response[0] ^= 1;
         response[13] = b'x';
         assert!(parse_dns_response(&response, &a).is_err());
+    }
+
+    #[test]
+    fn fake_pool_recycles_only_idle_leases() {
+        let mut pool = FakeIpPool::new("198.18.0.0/29".parse().unwrap());
+        let start = Instant::now();
+        let later = start + Duration::from_secs(1);
+        let first = pool.assign_at("first.test", start).unwrap();
+        let second = pool.assign_at("second.test", start).unwrap();
+        for host in ["3.test", "4.test", "5.test"] {
+            pool.assign_at(host, start).unwrap();
+        }
+        assert_eq!(pool.assign_at("new.test", later), None);
+        assert_eq!(pool.assign_at("first.test", later), Some(first));
+        assert_eq!(pool.assign_at("new.test", start + FAKE_LEASE), Some(second));
+        assert!(!pool.domain_to_ip.contains_key("second.test"));
+        assert_eq!(&*pool.ip_to_domain[&second].0, "new.test");
+        assert_eq!(pool.domain_to_ip["first.test"], first);
+        assert_eq!(pool.leases.len(), 5);
+    }
+
+    #[test]
+    fn large_fake_pool_and_expiry() {
+        let start = Instant::now();
+        for (prefix, capacity) in [(16, 65533), (15, 131069)] {
+            let mut pool = FakeIpPool::new(format!("198.18.0.0/{prefix}").parse().unwrap());
+            for n in 0..capacity {
+                pool.assign_at(&format!("d{n}.test"), start).unwrap();
+            }
+            assert!(pool.assign_at("overflow.test", start).is_none());
+            assert!(pool.assign_at("new.test", start + FAKE_LEASE).is_some());
+            assert_eq!(pool.leases.len(), capacity);
+            assert_eq!(pool.ip_to_domain.len(), capacity);
+            assert_eq!(pool.domain_to_ip.len(), capacity);
+        }
     }
 
     #[test]
