@@ -113,3 +113,6 @@ cargo test
 cargo build --release
 python tests/smoke.py target/release/AvenRoute.exe
 ```
+### Windows 0.1.6
+
+Use explicit tun.route-address networks and keep upstream addresses outside capture networks. Route ownership is journaled beside the standalone binary or under ProgramData/Kazenlo for managed deployments. Run AvenRoute.exe --recover-tun with the driver present to handle a stale journal after the owning process exited. Keep the directory administrator-writable only. Recovery can refuse to act on a changed interface. Verify cleanup on the target Windows host.

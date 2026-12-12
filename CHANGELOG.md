@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.6
+
+- Validate explicit Windows capture ranges against known DNS, proxy, listener, DIRECT and adapter addresses before changing routes.
+- Record route ownership before installation. On restart, verify process exit and interface identity before cleaning stale entries. Handle console shutdown signals.
+- Race upstream TCP connections with staggered starts and per-address timeouts so one unavailable address cannot consume the entire delay budget.
+- Check protected release ancestry and asset digests in CI.
+
 ## 0.1.5 Windows candidate
 
 - Install explicit IPv4 and IPv6 TUN routes in the Windows active store and remove owned routes on shutdown or setup failure.
