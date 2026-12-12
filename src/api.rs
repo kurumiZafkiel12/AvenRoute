@@ -99,260 +99,278 @@ async fn handle_client(
     reload_slot: Arc<Semaphore>,
     read_timeout: Duration,
 ) -> io::Result<()> {
-    // Headers and body share one deadline; progress does not extend it.
-    let deadline = Instant::now() + read_timeout;
+    // Only a bodyless, explicitly opted-in poll can retain the connection.
+    // Parse and authenticate each subsequent request independently.
+    let mut poll_count = 0;
     let mut buf = vec![0u8; MAX_API_REQ];
-    let mut total = 0usize;
-    let mut header_end = None;
+    loop {
+        // Headers and body share one deadline; progress does not extend it.
+        let deadline = Instant::now() + read_timeout;
+        let mut total = 0usize;
+        let mut header_end = None;
 
-    while total < buf.len() {
-        let start = total.saturating_sub(3);
-        let n = read_before(&mut stream, &mut buf[total..], deadline).await?;
-        if n == 0 {
-            break;
+        while total < buf.len() {
+            let start = total.saturating_sub(3);
+            let n = read_before(&mut stream, &mut buf[total..], deadline).await?;
+            if n == 0 {
+                break;
+            }
+            total += n;
+            if let Some(pos) = find_header_end(&buf[start..total]) {
+                header_end = Some(start + pos);
+                break;
+            }
         }
-        total += n;
-        if let Some(pos) = find_header_end(&buf[start..total]) {
-            header_end = Some(start + pos);
-            break;
+
+        let Some(hend) = header_end else {
+            return Ok(());
+        };
+
+        let mut headers = [httparse::EMPTY_HEADER; 64];
+        let mut req = httparse::Request::new(&mut headers);
+        if !matches!(req.parse(&buf[..hend]), Ok(httparse::Status::Complete(_))) {
+            return write_json(&mut stream, 400, &json!({ "message": "malformed HTTP request" })).await;
         }
-    }
+        let content_len = match request_content_length(req.headers) {
+            Ok(len) => len,
+            Err(message) => return write_json(&mut stream, 400, &json!({ "message": message })).await,
+        };
+        if content_len > MAX_API_REQ - hend {
+            return write_json(&mut stream, 413, &json!({ "message": "request too large" })).await;
+        }
 
-    let Some(hend) = header_end else {
-        return Ok(());
-    };
-
-    let mut headers = [httparse::EMPTY_HEADER; 64];
-    let mut req = httparse::Request::new(&mut headers);
-    if !matches!(req.parse(&buf[..hend]), Ok(httparse::Status::Complete(_))) {
-        return write_json(&mut stream, 400, &json!({ "message": "malformed HTTP request" })).await;
-    }
-    let content_len = match request_content_length(req.headers) {
-        Ok(len) => len,
-        Err(message) => return write_json(&mut stream, 400, &json!({ "message": message })).await,
-    };
-    if content_len > MAX_API_REQ - hend {
-        return write_json(&mut stream, 413, &json!({ "message": "request too large" })).await;
-    }
-
-    let method = req.method.unwrap_or("GET").to_owned();
-    let full_path = req.path.unwrap_or("/").to_owned();
-    let origin = req
-        .headers
-        .iter()
-        .find(|h| h.name.eq_ignore_ascii_case("Origin"))
-        .and_then(|h| std::str::from_utf8(h.value).ok())
-        .map(str::trim)
-        .filter(|o| is_loopback_origin(o))
-        .map(str::to_owned);
-
-    // CORS preflight (only reflect loopback origins)
-    if method == "OPTIONS" {
-        return write_empty_cors(&mut stream, 204, origin.as_deref()).await;
-    }
-
-    // Secret authentication
-    if let Some(secret) = &state.secret {
-        let expected = format!("Bearer {secret}");
-        let header_ok = req
+        let method = req.method.unwrap_or("GET").to_owned();
+        let full_path = req.path.unwrap_or("/").to_owned();
+        let origin = req
             .headers
             .iter()
-            .find(|h| h.name.eq_ignore_ascii_case("Authorization"))
+            .find(|h| h.name.eq_ignore_ascii_case("Origin"))
             .and_then(|h| std::str::from_utf8(h.value).ok())
-            .is_some_and(|v| v.trim() == expected);
-        let query_ok = extract_query_param(&full_path, "token").is_some_and(|t| t == *secret);
-        if !header_ok && !query_ok {
-            return write_json(&mut stream, 401, &json!({ "message": "Unauthorized" })).await;
-        }
-    }
+            .map(str::trim)
+            .filter(|o| is_loopback_origin(o))
+            .map(str::to_owned);
 
-    // Read body if Content-Length is present. Never dispatch a truncated body.
-    while total < hend + content_len {
-        let n = read_before(&mut stream, &mut buf[total..hend + content_len], deadline).await?;
-        if n == 0 {
-            return write_json(&mut stream, 400, &json!({ "message": "incomplete HTTP body" })).await;
+        // CORS preflight (only reflect loopback origins)
+        if method == "OPTIONS" {
+            return write_empty_cors(&mut stream, 204, origin.as_deref()).await;
         }
-        total += n;
-    }
-    let body = &buf[hend..hend + content_len];
 
-    let (path, query) = match full_path.split_once('?') {
-        Some((p, q)) => (p, q),
-        None => (full_path.as_str(), ""),
-    };
-
-    match (method.as_str(), path) {
-        ("GET", "/") => {
-            write_json(&mut stream, 200, &json!({ "hello": "avenroute" })).await
-        }
-        ("GET", "/version") => {
-            write_json(
-                &mut stream,
-                200,
-                &json!({
-                    "version": env!("CARGO_PKG_VERSION"),
-                    "meta": true,
-                    "core": "AvenRoute",
-                }),
-            )
-            .await
-        }
-        ("GET", "/configs") => {
-            let router = state.current_router();
-            let fmt = state.source_format.read().map(|s| s.clone()).unwrap_or_default();
-            let warns = state.warnings.read().map(|w| w.clone()).unwrap_or_default();
-            write_json(
-                &mut stream,
-                200,
-                &json!({
-                    "port": state.http_port,
-                    "socks-port": state.socks_port,
-                    "mixed-port": state.mixed_port,
-                    "allow-lan": state.allow_lan,
-                    "mode": router.mode().as_str(),
-                    "source-format": fmt,
-                    "strict-routing": router.strict_routing(),
-                    "warnings": warns,
-                }),
-            )
-            .await
-        }
-        ("PATCH", "/configs") => {
-            let router = state.current_router();
-            if let Ok(payload) = serde_json::from_slice::<Value>(body)
-                && let Some(mode_str) = payload.get("mode").and_then(Value::as_str)
-                && let Some(mode) = RouteMode::parse(mode_str)
-            {
-                router.set_mode(mode);
-                return write_empty(&mut stream, 204).await;
-            }
-            write_json(&mut stream, 400, &json!({ "message": "invalid config patch" })).await
-        }
-        ("PUT", "/configs") => {
-            let path_opt = serde_json::from_slice::<Value>(body)
-                .ok()
-                .and_then(|v| v.get("path").and_then(Value::as_str).map(PathBuf::from));
-            let Some(cfg_path) = path_opt else {
-                return write_json(&mut stream, 400, &json!({ "message": "missing config `path`" })).await;
-            };
-            let Ok(permit) = reload_slot.try_acquire_owned() else {
-                return write_json(&mut stream, 503, &json!({ "message": "config reload already in progress" })).await;
-            };
-            let work = BlockingWork::for_reload(permit);
-            let current = state.current_router();
-            let deadline = Instant::now() + API_RELOAD_TIMEOUT;
-            let result = timeout_at(
-                deadline,
-                reload_router_from_path(cfg_path, state.blocked_local_ports.clone(), current, &work),
-            )
-            .await;
-            let reply = match result {
-                _ if Instant::now() >= deadline => (504, Some("config reload timed out".to_owned())),
-                Ok(Ok((new_router, fmt, warns))) => {
-                    if let Ok(mut guard) = state.router.write() {
-                        *guard = new_router;
-                        state.health_check_reload.notify_one();
-                    }
-                    if let Ok(mut f) = state.source_format.write() {
-                        *f = fmt;
-                    }
-                    if let Ok(mut w) = state.warnings.write() {
-                        *w = warns;
-                    }
-                    (204, None)
-                }
-                Ok(Err(err)) => {
-                    (400, Some(format!("reload failed: {err}")))
-                }
-                Err(_) => (504, Some("config reload timed out".to_owned())),
-            };
-            // Hold the slot through publication, not through the socket write.
-            drop(work);
-            match reply {
-                (status, None) => write_empty(&mut stream, status).await,
-                (status, Some(message)) => write_json(&mut stream, status, &json!({ "message": message })).await,
+        // Secret authentication
+        if let Some(secret) = &state.secret {
+            let expected = format!("Bearer {secret}");
+            let header_ok = req
+                .headers
+                .iter()
+                .find(|h| h.name.eq_ignore_ascii_case("Authorization"))
+                .and_then(|h| std::str::from_utf8(h.value).ok())
+                .is_some_and(|v| v.trim() == expected);
+            let query_ok = extract_query_param(&full_path, "token").is_some_and(|t| t == *secret);
+            if !header_ok && !query_ok {
+                return write_json(&mut stream, 401, &json!({ "message": "Unauthorized" })).await;
             }
         }
-        ("GET", "/proxies") => {
-            let snap = state.current_router().outbounds().snapshot_proxies();
-            write_json(&mut stream, 200, &snap).await
+
+        if method == "GET" && full_path == "/connections" && total == hend && content_len == 0 &&
+            poll_count < 256 && req.version == Some(1) &&
+            req.headers.iter().any(|h| h.name.eq_ignore_ascii_case("X-Kazenlo-Poll") && h.value == b"1") &&
+            !req.headers.iter().any(|h| h.name.eq_ignore_ascii_case("Connection") && h.value.eq_ignore_ascii_case(b"close")) {
+            let snapshot = state.tracker.snapshot();
+            write_response(&mut stream, 200, &snapshot, "keep-alive").await?;
+            poll_count += 1;
+            let mut next = [0u8; 1];
+            if timeout(Duration::from_secs(10), stream.peek(&mut next)).await?? == 0 {
+                return Ok(());
+            }
+            continue;
         }
-        ("GET", "/rules") => {
-            let snap = state.current_router().snapshot_rules();
-            write_json(&mut stream, 200, &snap).await
+        // Read body if Content-Length is present. Never dispatch a truncated body.
+        while total < hend + content_len {
+            let n = read_before(&mut stream, &mut buf[total..hend + content_len], deadline).await?;
+            if n == 0 {
+                return write_json(&mut stream, 400, &json!({ "message": "incomplete HTTP body" })).await;
+            }
+            total += n;
         }
-        ("GET", "/connections") => {
-            let snap = state.tracker.snapshot();
-            write_json(&mut stream, 200, &snap).await
-        }
-        ("DELETE", "/connections") => {
-            state.tracker.clear_active();
-            write_empty(&mut stream, 204).await
-        }
-        _ if path.starts_with("/proxies/") => {
-            let router = state.current_router();
-            let rest = &path["/proxies/".len()..];
-            if let Some(raw_name) = rest.strip_suffix("/delay") {
-                let name = url_decode(raw_name);
-                let url = extract_query_param(query, "url")
-                    .unwrap_or_else(|| "http://www.gstatic.com/generate_204".to_owned());
-                let timeout_ms = extract_query_param(query, "timeout")
-                    .and_then(|t| t.parse::<u64>().ok())
-                    .unwrap_or(5000);
-                match router
-                    .outbounds()
-                    .test_delay(&name, &url, timeout_ms)
-                    .await
+        let body = &buf[hend..hend + content_len];
+
+        let (path, query) = match full_path.split_once('?') {
+            Some((p, q)) => (p, q),
+            None => (full_path.as_str(), ""),
+        };
+
+        return match (method.as_str(), path) {
+            ("GET", "/") => {
+                write_json(&mut stream, 200, &json!({ "hello": "avenroute" })).await
+            }
+            ("GET", "/version") => {
+                write_json(
+                    &mut stream,
+                    200,
+                    &json!({
+                        "version": env!("CARGO_PKG_VERSION"),
+                        "meta": true,
+                        "core": "AvenRoute",
+                    }),
+                )
+                .await
+            }
+            ("GET", "/configs") => {
+                let router = state.current_router();
+                let fmt = state.source_format.read().map(|s| s.clone()).unwrap_or_default();
+                let warns = state.warnings.read().map(|w| w.clone()).unwrap_or_default();
+                write_json(
+                    &mut stream,
+                    200,
+                    &json!({
+                        "port": state.http_port,
+                        "socks-port": state.socks_port,
+                        "mixed-port": state.mixed_port,
+                        "allow-lan": state.allow_lan,
+                        "mode": router.mode().as_str(),
+                        "source-format": fmt,
+                        "strict-routing": router.strict_routing(),
+                        "warnings": warns,
+                    }),
+                )
+                .await
+            }
+            ("PATCH", "/configs") => {
+                let router = state.current_router();
+                if let Ok(payload) = serde_json::from_slice::<Value>(body)
+                    && let Some(mode_str) = payload.get("mode").and_then(Value::as_str)
+                    && let Some(mode) = RouteMode::parse(mode_str)
                 {
-                    Ok(delay) => write_json(&mut stream, 200, &json!({ "delay": delay })).await,
-                    Err(err) => {
-                        eprintln!("[delay] `{name}` failed: {err}");
-                        write_json(&mut stream, 504, &json!({ "message": err.to_string() })).await
-                    }
+                    router.set_mode(mode);
+                    return write_empty(&mut stream, 204).await;
                 }
-            } else {
-                let name = url_decode(rest);
-                match method.as_str() {
-                    "GET" => match router.outbounds().snapshot_proxy(&name) {
-                        Some(v) => write_json(&mut stream, 200, &v).await,
-                        None => {
-                            write_json(&mut stream, 404, &json!({ "message": "proxy not found" }))
-                                .await
+                write_json(&mut stream, 400, &json!({ "message": "invalid config patch" })).await
+            }
+            ("PUT", "/configs") => {
+                let path_opt = serde_json::from_slice::<Value>(body)
+                    .ok()
+                    .and_then(|v| v.get("path").and_then(Value::as_str).map(PathBuf::from));
+                let Some(cfg_path) = path_opt else {
+                    return write_json(&mut stream, 400, &json!({ "message": "missing config `path`" })).await;
+                };
+                let Ok(permit) = reload_slot.try_acquire_owned() else {
+                    return write_json(&mut stream, 503, &json!({ "message": "config reload already in progress" })).await;
+                };
+                let work = BlockingWork::for_reload(permit);
+                let current = state.current_router();
+                let deadline = Instant::now() + API_RELOAD_TIMEOUT;
+                let result = timeout_at(
+                    deadline,
+                    reload_router_from_path(cfg_path, state.blocked_local_ports.clone(), current, &work),
+                )
+                .await;
+                let reply = match result {
+                    _ if Instant::now() >= deadline => (504, Some("config reload timed out".to_owned())),
+                    Ok(Ok((new_router, fmt, warns))) => {
+                        if let Ok(mut guard) = state.router.write() {
+                            *guard = new_router;
+                            state.health_check_reload.notify_one();
                         }
-                    },
-                    "PUT" => {
-                        let selected = serde_json::from_slice::<Value>(body)
-                            .ok()
-                            .and_then(|v| v.get("name").and_then(Value::as_str).map(str::to_owned));
-                        match selected {
-                            Some(target) => {
-                                match router.outbounds().select_proxy(&name, &target) {
-                                    Ok(()) => write_empty(&mut stream, 204).await,
-                                    Err(err) => {
-                                        write_json(
-                                            &mut stream,
-                                            400,
-                                            &json!({ "message": err.to_string() }),
-                                        )
-                                        .await
+                        if let Ok(mut f) = state.source_format.write() {
+                            *f = fmt;
+                        }
+                        if let Ok(mut w) = state.warnings.write() {
+                            *w = warns;
+                        }
+                        (204, None)
+                    }
+                    Ok(Err(err)) => {
+                        (400, Some(format!("reload failed: {err}")))
+                    }
+                    Err(_) => (504, Some("config reload timed out".to_owned())),
+                };
+                // Hold the slot through publication, not through the socket write.
+                drop(work);
+                match reply {
+                    (status, None) => write_empty(&mut stream, status).await,
+                    (status, Some(message)) => write_json(&mut stream, status, &json!({ "message": message })).await,
+                }
+            }
+            ("GET", "/proxies") => {
+                let snap = state.current_router().outbounds().snapshot_proxies();
+                write_json(&mut stream, 200, &snap).await
+            }
+            ("GET", "/rules") => {
+                let snap = state.current_router().snapshot_rules();
+                write_json(&mut stream, 200, &snap).await
+            }
+            ("GET", "/connections") => {
+                let snap = state.tracker.snapshot();
+                write_json(&mut stream, 200, &snap).await
+            }
+            ("DELETE", "/connections") => {
+                state.tracker.clear_active();
+                write_empty(&mut stream, 204).await
+            }
+            _ if path.starts_with("/proxies/") => {
+                let router = state.current_router();
+                let rest = &path["/proxies/".len()..];
+                if let Some(raw_name) = rest.strip_suffix("/delay") {
+                    let name = url_decode(raw_name);
+                    let url = extract_query_param(query, "url")
+                        .unwrap_or_else(|| "http://www.gstatic.com/generate_204".to_owned());
+                    let timeout_ms = extract_query_param(query, "timeout")
+                        .and_then(|t| t.parse::<u64>().ok())
+                        .unwrap_or(5000);
+                    match router
+                        .outbounds()
+                        .test_delay(&name, &url, timeout_ms)
+                        .await
+                    {
+                        Ok(delay) => write_json(&mut stream, 200, &json!({ "delay": delay })).await,
+                        Err(err) => {
+                            eprintln!("[delay] `{name}` failed: {err}");
+                            write_json(&mut stream, 504, &json!({ "message": err.to_string() })).await
+                        }
+                    }
+                } else {
+                    let name = url_decode(rest);
+                    match method.as_str() {
+                        "GET" => match router.outbounds().snapshot_proxy(&name) {
+                            Some(v) => write_json(&mut stream, 200, &v).await,
+                            None => {
+                                write_json(&mut stream, 404, &json!({ "message": "proxy not found" }))
+                                    .await
+                            }
+                        },
+                        "PUT" => {
+                            let selected = serde_json::from_slice::<Value>(body)
+                                .ok()
+                                .and_then(|v| v.get("name").and_then(Value::as_str).map(str::to_owned));
+                            match selected {
+                                Some(target) => {
+                                    match router.outbounds().select_proxy(&name, &target) {
+                                        Ok(()) => write_empty(&mut stream, 204).await,
+                                        Err(err) => {
+                                            write_json(
+                                                &mut stream,
+                                                400,
+                                                &json!({ "message": err.to_string() }),
+                                            )
+                                            .await
+                                        }
                                     }
                                 }
-                            }
-                            None => {
-                                write_json(
-                                    &mut stream,
-                                    400,
-                                    &json!({ "message": "missing `name` field" }),
-                                )
-                                .await
+                                None => {
+                                    write_json(
+                                        &mut stream,
+                                        400,
+                                        &json!({ "message": "missing `name` field" }),
+                                    )
+                                    .await
+                                }
                             }
                         }
+                        _ => write_json(&mut stream, 405, &json!({ "message": "method not allowed" })).await,
                     }
-                    _ => write_json(&mut stream, 405, &json!({ "message": "method not allowed" })).await,
                 }
             }
-        }
-        _ => write_json(&mut stream, 404, &json!({ "message": "not found" })).await,
+            _ => write_json(&mut stream, 404, &json!({ "message": "not found" })).await,
+        };
     }
 }
 
@@ -510,13 +528,17 @@ fn is_loopback_origin(origin: &str) -> bool {
 }
 
 async fn write_json(stream: &mut TcpStream, status: u16, value: &Value) -> io::Result<()> {
+    write_response(stream, status, value, "close").await
+}
+
+async fn write_response(stream: &mut TcpStream, status: u16, value: &Value, connection: &str) -> io::Result<()> {
     let body = serde_json::to_vec(value).unwrap_or_else(|_| b"{}".to_vec());
     let reason = status_reason(status);
     let head = format!(
         "HTTP/1.1 {status} {reason}\r\n\
          Content-Type: application/json; charset=utf-8\r\n\
          Content-Length: {}\r\n\
-         Connection: close\r\n\r\n",
+         Connection: {connection}\r\n\r\n",
         body.len()
     );
     timeout(API_WRITE_TIMEOUT, async {
