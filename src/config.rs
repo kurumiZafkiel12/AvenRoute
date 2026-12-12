@@ -141,7 +141,9 @@ pub struct DnsConfig {
     pub fallback: Vec<String>,
     #[serde(default, rename = "nameserver-policy", deserialize_with = "deserialize_null_default")]
     pub nameserver_policy: BTreeMap<String, DnsPolicyServers>,
-    #[serde(default, rename = "geosite-path")]
+    #[serde(default, flatten)]
+    pub extra: BTreeMap<String,serde_yaml::Value>,
+    #[serde(default, rename = "geosite-path", alias="geodata-path")]
     pub geosite_path: Option<String>,
 }
 
@@ -632,6 +634,10 @@ fn parse_mihomo_yaml(content: &str) -> io::Result<AppConfig> {
     if yaml.site_path.is_some() { yaml.dns.geosite_path = yaml.site_path.take(); }
     let strict = yaml.strict_routing;
     let mut warnings = Vec::new();
+    for key in yaml.dns.extra.keys(){
+        if strict {return Err(strict_policy_error(format!("unsupported dns field: {key}")))}
+        warnings.push(format!("ignored unsupported dns field: {key}"));
+    }
     for key in yaml.unknown.keys() {
         if strict {
             return Err(strict_policy_error(format!("unsupported YAML field `{key}`")));
@@ -1138,6 +1144,15 @@ fn parse_singbox_json(content: &str) -> io::Result<AppConfig> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn geodata_aliases_and_unknown_fields(){
+        for yaml in ["dns: {geosite-path: explicit.dat}","dns: {geodata-path: explicit.dat}","geodata-path: explicit.dat"]{
+            assert_eq!(parse_mihomo_yaml(yaml).unwrap().dns.geosite_path.as_deref(),Some("explicit.dat"));
+        }
+        let cfg=parse_mihomo_yaml("dns: {typo: true}").unwrap();
+        assert!(cfg.warnings.iter().any(|w|w=="ignored unsupported dns field: typo"));
+        assert!(parse_mihomo_yaml("strict-routing: true\ndns: {typo: true}").is_err());
+    }
     use super::*;
 
     #[test]
