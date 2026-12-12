@@ -52,19 +52,26 @@ pub async fn wrap_grpc(
         .send_request(req, false)
         .map_err(|e| io::Error::other(format!("gRPC send_request: {e}")))?;
 
-    let response = response_fut
-        .await
-        .map_err(|e| io::Error::other(format!("gRPC response error: {e}")))?;
-    if !response.status().is_success() {
-        return Err(io::Error::new(
-            io::ErrorKind::ConnectionRefused,
-            format!("gRPC upstream returned HTTP {}", response.status()),
-        ));
-    }
+    // Some servers defer their response headers until the first request DATA.
+    // Never block the writer on headers. Drop the waiter with the stream.
+    let (mut tx, headers) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let result = tokio::select! {
+            _ = tx.closed() => return,
+            response = response_fut => response,
+        };
+        let result = match result {
+            Ok(r) if r.status().is_success() => Ok(r.into_body()),
+            Ok(r) => Err(io::Error::new(io::ErrorKind::ConnectionRefused,
+                format!("gRPC upstream returned HTTP {}", r.status()))),
+            Err(e) => Err(io::Error::other(format!("gRPC response error: {e}"))),
+        };
+        let _ = tx.send(result);
+    });
 
     Ok(Box::new(GrpcByteStream {
         send: send_stream,
-        recv: response.into_body(),
+        recv: ResponseState::Waiting(headers),
         raw_in: BytesMut::new(),
         plain_out: Vec::new(),
         plain_pos: 0,
@@ -73,10 +80,44 @@ pub async fn wrap_grpc(
 
 struct GrpcByteStream {
     send: h2::SendStream<Bytes>,
-    recv: h2::RecvStream,
+    recv: ResponseState,
     raw_in: BytesMut,
     plain_out: Vec<u8>,
     plain_pos: usize,
+}
+
+enum ResponseState {
+    Waiting(tokio::sync::oneshot::Receiver<io::Result<h2::RecvStream>>),
+    Ready(h2::RecvStream),
+    Failed(io::Error),
+}
+
+impl ResponseState {
+    fn poll_headers(&mut self, cx: Option<&mut Context<'_>>) -> Poll<io::Result<&mut h2::RecvStream>> {
+        if let Self::Waiting(rx) = self {
+            // try_recv does not replace a split reader's registered waker.
+            let result = if let Some(cx) = cx {
+                std::task::ready!(Pin::new(rx).poll(cx)).ok()
+            } else {
+                use tokio::sync::oneshot::error::TryRecvError;
+                match rx.try_recv() {
+                    Ok(value) => Some(value),
+                    Err(TryRecvError::Empty) => return Poll::Pending,
+                    Err(TryRecvError::Closed) => None,
+                }
+            };
+            *self = match result {
+                Some(Ok(stream)) => Self::Ready(stream),
+                Some(Err(e)) => Self::Failed(e),
+                None => Self::Failed(io::Error::other("gRPC response task stopped")),
+            };
+        }
+        match self {
+            Self::Ready(stream) => Poll::Ready(Ok(stream)),
+            Self::Failed(e) => Poll::Ready(Err(io::Error::new(e.kind(), e.to_string()))),
+            Self::Waiting(_) => Poll::Pending,
+        }
+    }
 }
 
 fn encode_varint(mut v: usize, out: &mut BytesMut) {
@@ -191,7 +232,8 @@ impl AsyncRead for GrpcByteStream {
                 Ok(None) => {}
             }
 
-            match this.recv.poll_data(cx) {
+            let recv = std::task::ready!(this.recv.poll_headers(Some(cx)))?;
+            match recv.poll_data(cx) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(None) => return Poll::Ready(Ok(())),
                 Poll::Ready(Some(Err(e))) => {
@@ -200,7 +242,7 @@ impl AsyncRead for GrpcByteStream {
                 Poll::Ready(Some(Ok(chunk))) => {
                     let len = chunk.len();
                     this.raw_in.extend_from_slice(&chunk);
-                    let _ = this.recv.flow_control().release_capacity(len);
+                    recv.flow_control().release_capacity(len).map_err(io::Error::other)?;
                 }
             }
         }
@@ -216,6 +258,9 @@ impl AsyncWrite for GrpcByteStream {
         let this = self.get_mut();
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
+        }
+        if let Poll::Ready(Err(e)) = this.recv.poll_headers(None) {
+            return Poll::Ready(Err(e));
         }
         let chunk_len = buf.len().min(16384);
         let frame = encode_gun_frame(&buf[..chunk_len]);
@@ -254,6 +299,31 @@ impl AsyncWrite for GrpcByteStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn headers_after_request_data() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (client, server) = tokio::io::duplex(65536);
+        let peer = tokio::spawn(async move {
+            let mut session = h2::server::handshake(server).await.unwrap();
+            let (req, mut respond) = session.accept().await.unwrap().unwrap();
+            let driver = tokio::spawn(async move { while session.accept().await.is_some() {} });
+            let frame = req.into_body().data().await.unwrap().unwrap();
+            assert_eq!(frame, encode_gun_frame(b"ping"));
+            let mut send = respond.send_response(http::Response::new(()), false).unwrap();
+            send.send_data(encode_gun_frame(b"pong"), true).unwrap();
+            driver.await.unwrap();
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            let mut stream = wrap_grpc(Box::new(client), "localhost", "echo").await.unwrap();
+            stream.write_all(b"ping").await.unwrap();
+            let mut buf = [0; 4];
+            stream.read_exact(&mut buf).await.unwrap();
+            assert_eq!(&buf, b"pong");
+            drop(stream);
+            peer.await.unwrap();
+        }).await.unwrap();
+    }
 
     #[test]
     fn gun_grpc_frame_roundtrip() {
