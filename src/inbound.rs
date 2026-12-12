@@ -728,5 +728,14 @@ async fn reply_http(client: &mut Client, code: u16) -> io::Result<()> {
     let response = format!(
         "HTTP/1.1 {code} {reason}\r\n{extra}Content-Length: 0\r\nConnection: close\r\n\r\n"
     );
-    client.write_all(response.as_bytes()).await
+    client.write_all(response.as_bytes()).await?;
+    if code == 431 {
+        // On Windows a close with unread bytes may reset the connection before
+        // the peer sees the error. Send FIN first, then drain a bounded tail.
+        client.shutdown().await?;
+        let mut tail = client.take(HTTP_HEADER_LIMIT as u64);
+        let mut sink = tokio::io::sink();
+        let _ = timeout(Duration::from_millis(100), tokio::io::copy(&mut tail, &mut sink)).await;
+    }
+    Ok(())
 }
