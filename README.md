@@ -22,6 +22,27 @@ rules:
 
 ## Run
 
+### Validate before startup (full build)
+
+`AvenRoute --check config.yaml` loads providers, validates policy and compiles routes.
+It may fetch HTTP providers and resolve hostnames. It does not bind listeners, change
+OS routes or open Wintun. Exit status 0 can include warnings. Check stderr and the
+warning count. This does not prove ports are free or upstreams reachable.
+
+Supply an explicit inbound (for example `mixed-port: 7890`), an enabled DNS listener
+or TUN. Empty files no longer implicitly open port 7890. Proxy and group names must
+be unique, including nodes from providers. Missing outbound references warn by
+default and fail with `strict-routing: true`. Strict mode also rejects unmatched
+traffic. Keep an explicit final `MATCH` rule when migrating.
+
+Windows validates proxy and DNS endpoints against active capture routes at startup
+and policy reload. Unresolved endpoints block capture. Check `GET /configs` for
+dynamic GEOIP/GEOSITE warnings. Reload does not change the active adapter.
+
+Fake-IP addresses stay reserved for at least 60 seconds after last use. When full,
+the pool reuses the oldest idle lease. If all leases are active, new names get
+SERVFAIL until a lease expires. For high churn choose `fake-ip-range: 198.18.0.0/15`.
+
 ### Mihomo YAML (recommended)
 
 ```powershell

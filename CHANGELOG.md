@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.0 (candidate)
+
+- Send gRPC request DATA before waiting for response headers to interoperate with deferred-response servers.
+- Check full configs without listening. Reject duplicate names and missing inbounds. Identify skipped nodes and report dangling references on load and reload.
+- Prevent permanent Fake-IP exhaustion with TTL-aware recency tracking and use the full configured range.
+- Reject unresolved Windows capture endpoints and surface dynamic DIRECT conflicts through the controller.
+- Increase the full TCP relay downstream buffer from 8 to 32 KiB to reduce I/O calls. Budget 24 KiB more per active tunnel.
+
 ## 0.1.9 (candidate)
 
 - Add domain and IP MRS v1 providers with validated cache fallback.
