@@ -5,6 +5,7 @@
 - Validate explicit Windows capture ranges against known DNS, proxy, listener, DIRECT and adapter addresses before changing routes.
 - Record route ownership before installation. On restart, verify process exit and interface identity before cleaning stale entries. Handle console shutdown signals.
 - Race upstream TCP connections with staggered starts and per-address timeouts so one unavailable address cannot consume the entire delay budget.
+- Reuse explicit authenticated polling connections to reduce TIME_WAIT sockets. Retry dynamic DNS port allocation on UDP conflicts without changing fixed-port errors.
 - Check protected release ancestry and asset digests in CI.
 
 ## 0.1.5 Windows candidate

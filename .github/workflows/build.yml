@@ -82,7 +82,16 @@ jobs:
           path: artifacts
       - run: sha256sum --check SHA256SUMS.txt
         working-directory: artifacts
+      - name: Detect a separately published release
+        id: existing
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases" --jq '.[].tag_name' > tags
+          if grep -Fxq "$GITHUB_REF_NAME" tags; then echo "skip=true" >> "$GITHUB_OUTPUT"; fi
       - uses: softprops/action-gh-release@v2
+        if: steps.existing.outputs.skip != 'true'
         with:
           files: artifacts/*
           fail_on_unmatched_files: true
