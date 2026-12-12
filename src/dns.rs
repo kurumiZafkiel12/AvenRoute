@@ -17,7 +17,7 @@ use crate::config::{DnsConfig, RawRule};
 use crate::outbound::tls::build_rustls_client_config;
 use crate::route::Router;
 
-mod domain_set;
+pub(crate) mod domain_set;
 mod transport;
 use domain_set::{DomainSet, GeoSite};
 use transport::{DoqServer, SecureServer, query_doh, query_doq};

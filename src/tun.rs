@@ -710,7 +710,7 @@ async fn run_data_plane(
             let Ok(target) = Target::new(&destination.ip().to_string(), destination.port()) else {
                 return;
             };
-            let (outbound, effective, _) = router.decide(&target).await;
+            let (outbound, effective, _) = router.decide_udp(&target).await;
             let reply = match router
                 .outbounds()
                 .exchange_udp(&outbound, &effective, payload)

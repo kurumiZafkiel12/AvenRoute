@@ -10,8 +10,8 @@ use crate::route::normalize_domain;
 
 const MAX_DATABASE_BYTES: usize = 32 * 1024 * 1024;
 
-#[derive(Default)]
-pub(super) struct DomainSet {
+#[derive(Default, Clone)]
+pub(crate) struct DomainSet {
     exact: HashSet<String>,
     suffix: HashSet<String>,
     keywords: Vec<String>,
@@ -19,7 +19,7 @@ pub(super) struct DomainSet {
 }
 
 impl DomainSet {
-    pub(super) fn from_provider(rules: &[RawRule]) -> Self {
+    pub(crate) fn from_provider(rules: &[RawRule]) -> Self {
         let mut set = Self::default();
         for rule in rules {
             let RawRule::Structured { kind, value, .. } = rule else {
@@ -36,14 +36,14 @@ impl DomainSet {
         set
     }
 
-    pub(super) fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.exact.is_empty()
             && self.suffix.is_empty()
             && self.keywords.is_empty()
             && self.regex.is_empty()
     }
 
-    pub(super) fn matches(&self, host: &str) -> bool {
+    pub(crate) fn matches(&self, host: &str) -> bool {
         self.exact.contains(host)
             || std::iter::once(host)
                 .chain(
@@ -114,10 +114,10 @@ struct Attribute {
     key: String,
 }
 
-pub(super) struct GeoSite(HashMap<String, Vec<Domain>>);
+pub(crate) struct GeoSite(HashMap<String, Vec<Domain>>);
 
 impl GeoSite {
-    pub(super) fn load(path: &Path) -> io::Result<Self> {
+    pub(crate) fn load(path: &Path) -> io::Result<Self> {
         let data = crate::provider::read_bounded_file(path, MAX_DATABASE_BYTES)?;
         let database = Database::decode(data.as_slice()).map_err(io::Error::other)?;
         let groups = database
@@ -135,7 +135,7 @@ impl GeoSite {
         Ok(Self(groups))
     }
 
-    pub(super) fn select(&self, selector: &str) -> Option<DomainSet> {
+    pub(crate) fn select(&self, selector: &str) -> Option<DomainSet> {
         let mut parts = selector.split('@');
         let domains = self.0.get(&parts.next()?.to_ascii_lowercase())?;
         let attributes: Vec<_> = parts.collect();

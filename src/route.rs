@@ -170,7 +170,12 @@ impl SuffixTrie {
     }
 }
 
+mod predicate;
+pub(crate) use predicate::Sites;
+use predicate::Predicate;
+
 enum RuleStage {
+    Condition(Predicate,String),
     DomainExact(HashMap<String, String>),
     DomainSuffix(SuffixTrie),
     DomainKeyword { keyword: String, target: String },
@@ -190,7 +195,8 @@ pub struct RuleSummary {
 
 pub struct Router {
     stages: Vec<RuleStage>,
-    summaries: Vec<RuleSummary>,
+    records: Vec<Value>,
+    indices: Vec<usize>,
     default_target: String,
     global_target: String,
     mode: RwLock<RouteMode>,
@@ -211,6 +217,7 @@ impl Router {
         outbounds: Arc<OutboundManager>,
         geoip: Arc<GeoIpDb>,
         strict_routing: bool,
+        sites: Sites,
     ) -> io::Result<Self> {
         let mut stages: Vec<RuleStage> = Vec::new();
         let mut summaries: Vec<RuleSummary> = Vec::new();
@@ -236,17 +243,44 @@ impl Router {
         };
         validate_target(&default_target)?;
         validate_target(&global_target)?;
+        let mut records = Vec::new();
+        let mut indices = Vec::new();
         for (index, raw) in raw_rules.into_iter().enumerate() {
             let first_summary = summaries.len();
-            compile_raw_rule(
-                raw,
-                None,
-                rule_sets,
-                &mut stages,
-                &mut summaries,
-                &mut warnings,
-                strict_routing,
-            );
+            let before = warnings.len();
+            let line = match &raw {
+                RawRule::Mihomo(s) => s.clone(),
+                RawRule::Structured{kind,value,target,..} => format!("{kind},{value},{target}"),
+            };
+            let kind = line.split(',').next().unwrap_or("").trim().to_ascii_uppercase();
+            let mut compiled = Vec::new();
+            if matches!(kind.as_str(),"GEOSITE"|"AND"|"OR"|"NOT"|"NETWORK") {
+                let result = line.rsplit_once(',').ok_or_else(||"missing target".to_owned()).and_then(|(expr,name)|{
+                    if name.trim().is_empty(){return Err("empty target".into())}
+                    Predicate::parse(expr,&sites,&geoip,0).map(|p|(p,name.trim().to_owned(),expr))
+                });
+                match result {
+                    Ok((p,name,expr))=>{
+                        summaries.push(RuleSummary{rule_type:kind.clone(),payload:expr.split_once(',').unwrap().1.to_owned(),proxy:name.clone()});
+                        compiled.push(RuleStage::Condition(p,name));
+                    }
+                    Err(reason)=>warnings.push(format!("rule #{} {kind}: {reason}",index+1))
+                }
+            } else {
+                compile_raw_rule(raw,None,rule_sets,&mut compiled,&mut summaries,&mut warnings,strict_routing);
+            }
+            let reason = if compiled.is_empty(){
+                Some(warnings.get(before).cloned().unwrap_or_else(||format!("{kind}: no usable matches")))
+            }else{None};
+            let summary=summaries.get(first_summary);
+            records.push(json!({
+                "index":index+1, "raw":line, "active":reason.is_none(), "reason":reason,
+                "type":summary.map_or(kind.as_str(),|s|s.rule_type.as_str()),
+                "payload":summary.map_or("",|s|s.payload.as_str()),
+                "proxy":summary.map_or("",|s|s.proxy.as_str())
+            }));
+            indices.resize(stages.len()+compiled.len(),index+1);
+            stages.extend(compiled);
             if strict_routing {
                 if let Some(warning) = warnings.first() {
                     return Err(strict_policy_error(format!("rule #{}: {warning}", index + 1)));
@@ -264,7 +298,7 @@ impl Router {
 
         Ok(Self {
             stages,
-            summaries,
+            records, indices,
             default_target,
             global_target,
             mode: RwLock::new(mode),
@@ -294,23 +328,26 @@ impl Router {
     }
 
     pub fn snapshot_rules(&self) -> Value {
-        let items: Vec<Value> = self
-            .summaries
-            .iter()
-            .map(|r| {
-                json!({
-                    "type": r.rule_type,
-                    "payload": r.payload,
-                    "proxy": r.proxy,
-                })
-            })
-            .collect();
-        json!({ "rules": items })
+        let mut reasons=std::collections::BTreeMap::new();
+        let mut inactive=0;
+        for row in &self.records {
+            if let Some(reason)=row["reason"].as_str(){
+                inactive+=1;
+                let group=if reason.contains("缺少 geosite.dat"){"缺少 geosite.dat 或分类"}else if reason.contains("缺少 Country.mmdb"){"缺少 Country.mmdb"}else{reason};
+                *reasons.entry(group).or_insert(0usize)+=1;
+            }
+        }
+        json!({"rules":self.records,"total":self.records.len(),"active":self.records.len()-inactive,"inactive":inactive,"reasons":reasons})
     }
 
-    #[allow(dead_code)]
-    pub fn rule_count(&self) -> usize {
-        self.summaries.len()
+    pub async fn diagnose(&self,target:&Target,udp:bool)->Value {
+        let mut index=0;
+        let (name,_,_)=self.evaluate(target,None,udp,&mut index).await;
+        json!({"index":index,"target":name,"mode":self.mode().as_str()})
+    }
+
+    pub async fn decide_udp(&self,target:&Target)->(String,Target,Option<Vec<SocketAddr>>){
+        self.evaluate(target,None,true,&mut 0).await
     }
 
     /// Evaluate routing rules and return (outbound_name, effective_target, resolved_direct_addrs).
@@ -324,6 +361,11 @@ impl Router {
         target: &Target,
         sniffed: Option<&Target>,
     ) -> (String, Target, Option<Vec<SocketAddr>>) {
+        self.evaluate(target,sniffed,false,&mut 0).await
+    }
+
+    async fn evaluate(&self,target:&Target,sniffed:Option<&Target>,udp:bool,index:&mut usize)
+        -> (String,Target,Option<Vec<SocketAddr>>) {
         // Fake-IP reverse lookup: restore original domain name if client dialed a Fake-IP
         let effective_target = if let Some(ip) = target.ip()
             && let Some(real_domain) = self.outbounds.dns().lookup_fake_ip(ip)
@@ -348,8 +390,18 @@ impl Router {
             .ip()
             .map(|ip| vec![SocketAddr::new(ip, port)]);
 
-        for stage in &self.stages {
+        for (number,stage) in self.stages.iter().enumerate() {
+            *index=self.indices[number];
             match stage {
+                RuleStage::Condition(predicate,name) => {
+                    let mut result=predicate.eval(host,port,udp,cached_ips.as_deref(),&self.geoip);
+                    if result.is_none(){
+                        let resolved=self.outbounds.dns().resolve(&effective_target.dns_name(),port).await.unwrap_or_default();
+                        cached_ips=Some(resolved);
+                        result=predicate.eval(host,port,udp,cached_ips.as_deref(),&self.geoip);
+                    }
+                    if result==Some(true){return (name.clone(),effective_target,cached_ips)}
+                }
                 RuleStage::DomainExact(map) => {
                     if let Some(h) = host
                         && let Some(t) = map.get(h)
@@ -430,6 +482,7 @@ impl Router {
                     }
                     if let Some(addrs) = &cached_ips
                         && addrs.iter().any(|a| {
+                            if country=="PRIVATE" { return predicate::private(a.ip()); }
                             self.geoip
                                 .lookup_country(a.ip().to_canonical())
                                 .is_some_and(|c| c.eq_ignore_ascii_case(country))
@@ -444,6 +497,7 @@ impl Router {
             }
         }
 
+        *index=0;
         (self.default_target.clone(), effective_target, cached_ips)
     }
 
@@ -706,6 +760,32 @@ mod tests {
     use crate::dns::DnsResolver;
 
     #[tokio::test]
+    async fn geosite_and_nested_rules() {
+        let dir=std::env::temp_dir().join(format!("sites-{}",rand::random::<u64>()));
+        std::fs::create_dir(&dir).unwrap();
+        let file=dir.join("geosite.dat");
+        std::fs::write(&file,b"\x0a\x14\x0a\x02CN\x12\x0e\x08\x02\x12\x0abaidu.test").unwrap();
+        let dns=Arc::new(DnsResolver::new(&DnsConfig::default()));
+        let out=Arc::new(OutboundManager::new(vec![],&HashMap::new(),vec![],dns,vec![]));
+        let rules=vec![
+            RawRule::Mihomo("GEOSITE,cn,DIRECT".into()),
+            RawRule::Mihomo("AND,((NETWORK,UDP),(OR,((DST-PORT,443),(NOT,((DST-PORT,80)))))),REJECT".into()),
+            RawRule::Mihomo("MATCH,Proxy".into())];
+        let make=|sites| Router::new(rules.clone(),&HashMap::new(),"DIRECT".into(),"DIRECT".into(),RouteMode::Rule,out.clone(),Arc::new(GeoIpDb::load(None,None)),false,sites).unwrap();
+        let router=make(Sites::fixture(&file));
+        let host=Target::new("www.baidu.test",443).unwrap();
+        assert_eq!(router.decide(&host).await.0,"DIRECT");
+        let other=Target::new("unknown.invalid",443).unwrap();
+        assert_eq!(router.decide(&other).await.0,"Proxy");
+        assert_eq!(router.decide_udp(&other).await.0,"REJECT");
+        let missing=make(Sites::default());
+        assert_eq!(missing.snapshot_rules()["inactive"],1);
+        assert_eq!(missing.diagnose(&host,false).await["index"],3);
+        std::fs::remove_file(file).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[tokio::test]
     async fn mihomo_rules_order_and_no_resolve() {
         let dns = Arc::new(DnsResolver::new(&DnsConfig::default()));
         let outbounds = Arc::new(OutboundManager::new(
@@ -734,7 +814,7 @@ mod tests {
             RouteMode::Rule,
             outbounds,
             geoip,
-            false,
+            false, Sites::default(),
         ).unwrap();
 
         let (out1, _, _) = router

@@ -294,6 +294,18 @@ async fn handle_client(
                 let snap = state.current_router().outbounds().snapshot_proxies();
                 write_json(&mut stream, 200, &snap).await
             }
+            ("GET", "/rules/diagnose") => {
+                let host=extract_query_param(query,"host").unwrap_or_default();
+                let port=extract_query_param(query,"port").unwrap_or_else(||"443".into()).parse::<u16>().unwrap_or(0);
+                let udp=extract_query_param(query,"network").is_some_and(|s|s.eq_ignore_ascii_case("udp"));
+                match crate::route::Target::new(&host,port) {
+                    Ok(target) if port>0 && !host.is_empty()=>{
+                        let snap=state.current_router().diagnose(&target,udp).await;
+                        write_json(&mut stream,200,&snap).await
+                    }
+                    _=>write_json(&mut stream,400,&json!({"message":"invalid domain, IP or port"})).await
+                }
+            }
             ("GET", "/rules") => {
                 let snap = state.current_router().snapshot_rules();
                 write_json(&mut stream, 200, &snap).await
@@ -420,6 +432,7 @@ fn build_reload_router(
     } else {
         cfg.default_target.clone()
     };
+    let sites = crate::route::Sites::load(&cfg, base_dir, &providers.rule_sets);
     let outbounds = Arc::new(OutboundManager::new(
         cfg.proxies,
         &providers.proxy_sets,
@@ -435,7 +448,7 @@ fn build_reload_router(
         cfg.mode,
         Arc::clone(&outbounds),
         geoip,
-        cfg.strict_routing,
+        cfg.strict_routing, sites,
     )?);
     let mut warnings = cfg.warnings;
     warnings.extend(dns.warnings.clone());
@@ -687,7 +700,7 @@ mod tests {
         ));
         let router = Arc::new(Router::new(
             vec![], &Default::default(), "DIRECT".into(), "DIRECT".into(),
-            RouteMode::Rule, outbounds, Arc::new(GeoIpDb::load(None, None)), false,
+            RouteMode::Rule, outbounds, Arc::new(GeoIpDb::load(None, None)), false, crate::route::Sites::default(),
         ).unwrap());
         Arc::new(ApiState {
             router: Arc::new(RwLock::new(router)),

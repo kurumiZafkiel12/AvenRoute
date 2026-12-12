@@ -176,6 +176,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     if tun_enabled {
         tun::validate_capture(&cfg, providers.proxy_sets.values().flatten()).await?;
     }
+    let sites = crate::route::Sites::load(&cfg, base_dir.as_deref(), &providers.rule_sets);
     let outbounds = Arc::new(OutboundManager::new(
         cfg.proxies,
         &providers.proxy_sets,
@@ -195,7 +196,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         cfg.mode,
         Arc::clone(&outbounds),
         geoip,
-        cfg.strict_routing,
+        cfg.strict_routing, sites,
     )?);
     for warning in &router.warnings {
         eprintln!("[warn] {warning}");

@@ -496,6 +496,8 @@ struct MihomoYamlConfig {
     authentication: Vec<String>,
     #[serde(default, rename = "mmdb-path")]
     mmdb_path: Option<String>,
+    #[serde(default, rename = "geosite-path", alias = "geodata-path")]
+    site_path: Option<String>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     dns: DnsConfig,
     #[serde(default, deserialize_with = "deserialize_null_default")]
@@ -620,9 +622,10 @@ fn parse_legacy_toml(content: &str) -> io::Result<AppConfig> {
 }
 
 fn parse_mihomo_yaml(content: &str) -> io::Result<AppConfig> {
-    let yaml: MihomoYamlConfig = serde_yaml::from_str(content)
+    let mut yaml: MihomoYamlConfig = serde_yaml::from_str(content)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("YAML parse error: {e}")))?;
 
+    if yaml.site_path.is_some() { yaml.dns.geosite_path = yaml.site_path.take(); }
     let strict = yaml.strict_routing;
     let mut warnings = Vec::new();
     for key in yaml.unknown.keys() {

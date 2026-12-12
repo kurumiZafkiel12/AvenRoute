@@ -380,7 +380,7 @@ async fn handle_socks5_udp(
                 }
                 client_src = Some(src);
                 if let Some((target, payload)) = parse_socks5_udp_packet(&c_buf[..n]) {
-                    let (outbound, effective_target, _) = router.decide(&target).await;
+                    let (outbound, effective_target, _) = router.decide_udp(&target).await;
                     if router.outbounds().is_reject(&outbound) {
                         continue;
                     }
