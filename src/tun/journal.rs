@@ -50,7 +50,10 @@ impl Journal {
     pub(super) fn acquire() -> io::Result<Self> {
         let exe = std::env::current_exe()?;
         let bin = exe.parent().ok_or_else(|| io::Error::other("missing binary directory"))?;
-        let dir = if bin.ends_with("Kazenlo/bin") { bin.parent().unwrap() } else { bin };
+        // Approved updates live one level deeper than the bundled executable.
+        let dir = bin.ancestors().take(2)
+            .find(|path| path.ends_with("Kazenlo/bin"))
+            .and_then(|path| path.parent()).unwrap_or(bin);
         let lock = fs::OpenOptions::new().create(true).truncate(false).write(true).share_mode(0)
             .open(dir.join("tun-routes.lock"))?;
         Ok(Self { path: dir.join("tun-routes.json"), _lock: lock })
