@@ -2,6 +2,10 @@
 
 A Rust-native proxy core supporting **Mihomo (Clash Meta) YAML import**, multi-protocol outbounds, high-performance routing, built-in DNS/Fake-IP, providers, and Clash External Controller REST API.
 
+[OpenWrt mipsel 安装、配置和回滚](OPENWRT.md)
+
+Windows TUN 静态冲突检查仅覆盖 IP-CIDR 类 DIRECT 规则。GEOIP/GEOSITE 指向 DIRECT 时提示动态冲突风险。接管前选择处于运行状态且有默认路由的物理接口，按路由与接口度量值排序。网络切换后请重启内核。域名规则需使用 ASCII Punycode。
+
 ## Run
 
 ### Mihomo YAML (recommended)

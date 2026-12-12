@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.8
+
+合并连续域名规则并保留首条匹配及真实序号。精简规则记录，缓存 GEOSITE，修复 DNS 别名、逻辑正则和 IDN 告警。Windows 按物理出口绑定 TUN 出站，加入 Clippy 门禁。增加 Linux TCP redir-port 和 OpenWrt MIPS 构建。
+
 ## 0.1.7
 
 - Retain declared rule positions and report inactive GEOSITE and nested logic. Use the same evaluator for TCP, UDP and diagnostics.
