@@ -251,6 +251,7 @@ async fn exchange_ss_udp(
         "[::]:0"
     };
     let sock = UdpSocket::bind(bind).await?;
+    crate::egress::bind(&sock,remote)?;
     sock.connect(remote).await?;
 
     let pkt = seal_ss_udp_packet(cipher, password, target, payload)?;
@@ -361,6 +362,7 @@ async fn exchange_socks5_udp(
         "[::]:0"
     };
     let udp = UdpSocket::bind(bind).await?;
+    crate::egress::bind(&udp,relay_addr)?;
     udp.connect(relay_addr).await?;
 
     let mut pkt = Vec::with_capacity(32 + payload.len());

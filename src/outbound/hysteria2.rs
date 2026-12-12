@@ -138,7 +138,7 @@ pub async fn dial_quic(
     } else {
         "[::]:0"
     };
-    let mut endpoint = Endpoint::client(bind_addr.parse().unwrap())?;
+    let mut endpoint = crate::egress::quic(bind_addr.parse().unwrap(),remote)?;
     endpoint.set_default_client_config(client_cfg);
 
     let server_name = sni.unwrap_or(server);

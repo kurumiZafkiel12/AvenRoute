@@ -61,7 +61,7 @@ async fn run_flow(
     let Ok(socket) = UdpSocket::bind(bind).await else {
         return;
     };
-    if socket.connect(peer).await.is_err() {
+    if crate::egress::bind(&socket,peer).is_err() || socket.connect(peer).await.is_err() {
         return;
     }
     let mut buffer = vec![0; 65_535];

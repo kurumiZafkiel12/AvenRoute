@@ -75,7 +75,7 @@ pub async fn connect_tcp(host: &str, port: u16, dns: &DnsResolver) -> io::Result
     stage("resolving <host>");
     let addresses = dns.resolve(host, port).await
         .map_err(|e| io::Error::new(e.kind(), "resolving <host> failed"))?;
-    stagger(addresses, TcpStream::connect).await
+    stagger(addresses, crate::egress::tcp).await
 }
 
 #[tokio::test]

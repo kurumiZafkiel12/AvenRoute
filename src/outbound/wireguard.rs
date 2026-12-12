@@ -366,6 +366,7 @@ pub async fn connect_wireguard(
         "[::]:0"
     };
     let udp = UdpSocket::bind(bind_addr).await?;
+    crate::egress::bind(&udp,peer_endpoint)?;
     udp.connect(peer_endpoint).await?;
 
     // Perform WireGuard Noise_IKpsk2 handshake

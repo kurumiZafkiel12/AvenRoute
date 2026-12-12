@@ -1,4 +1,5 @@
 mod api;
+mod egress;
 mod config;
 mod dns;
 mod geoip;
@@ -186,6 +187,14 @@ async fn main() -> Result<(), Box<dyn Error>> {
     #[cfg(windows)]
     if tun_enabled {
         tun::validate_capture(&cfg, providers.proxy_sets.values().flatten()).await?;
+        if !cfg.tun.route_addresses.is_empty() {
+            egress::enable()?;
+            if cfg.rules.iter().any(|r|match r{
+                config::RawRule::Structured{kind,target,..}=>matches!(kind.to_ascii_uppercase().as_str(),"GEOIP"|"GEOSITE") && target.eq_ignore_ascii_case("DIRECT"),
+                config::RawRule::Mihomo(s)=>{let mut it=s.split(',').map(str::trim);
+                    matches!(it.next().unwrap_or_default().to_ascii_uppercase().as_str(),"GEOIP"|"GEOSITE") && it.nth(1).is_some_and(|t|t.eq_ignore_ascii_case("DIRECT"))}
+            }){eprintln!("[warn] 无法静态校验 GEOIP/GEOSITE→DIRECT 与捕获网段的冲突（已启用出站绑定）");}
+        }
     }
     let sites = crate::route::Sites::load(&cfg, base_dir.as_deref(), &providers.rule_sets);
     let outbounds = Arc::new(OutboundManager::new(

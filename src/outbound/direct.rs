@@ -1,7 +1,7 @@
 use std::io;
 use std::net::SocketAddr;
 
-use tokio::net::TcpStream;
+
 
 use crate::dns::DnsResolver;
 use crate::outbound::OutboundManager;
@@ -55,7 +55,7 @@ pub async fn connect_direct_addrs(
     let mut last_err = None;
     for &addr in addrs {
         check_local_destination(addr, blocked_local_ports)?;
-        match TcpStream::connect(addr).await {
+        match crate::egress::tcp(addr).await {
             Ok(stream) => {
                 let _ = stream.set_nodelay(true);
                 return Ok(Box::new(stream));

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use quinn::crypto::rustls::QuicClientConfig;
 use rustls::{ClientConfig, pki_types::ServerName};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
+
 use tokio::sync::Mutex;
 use tokio::time::timeout;
 use tokio_rustls::TlsConnector;
@@ -62,7 +62,7 @@ impl SecureServer {
         query: &[u8],
     ) -> io::Result<Vec<u8>> {
         let server_name = ServerName::try_from(self.host.clone()).map_err(io::Error::other)?;
-        let tcp = TcpStream::connect(addresses).await?;
+        let tcp = crate::egress::any(addresses).await?;
         let connector = TlsConnector::from(Arc::clone(&dns.tls_config));
         let mut tls = connector.connect(server_name, tcp).await?;
         tls.write_all(&frame(query)).await?;
@@ -109,7 +109,7 @@ impl DoqServer {
                 "[::]:0"
             };
             let attempt = async {
-                let mut endpoint = quinn::Endpoint::client(bind.parse().unwrap())?;
+                let mut endpoint = crate::egress::quic(bind.parse().unwrap(),remote)?;
                 endpoint.set_default_client_config(config.clone());
                 let connection = endpoint
                     .connect(remote, &self.server.host)

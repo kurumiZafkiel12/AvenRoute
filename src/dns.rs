@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use ipnet::Ipv4Net;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream, UdpSocket, lookup_host};
+use tokio::net::{TcpListener, UdpSocket, lookup_host};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use tokio::time::timeout;
@@ -871,7 +871,7 @@ pub(crate) async fn write_frame(
 
 async fn query_tcp(server: SocketAddr, packet: &[u8]) -> io::Result<Vec<u8>> {
     timeout(DNS_TIMEOUT, async {
-        let mut stream = TcpStream::connect(server).await?;
+        let mut stream = crate::egress::tcp(server).await?;
         write_frame(&mut stream, packet).await?;
         read_frame(&mut stream).await
     })
@@ -978,6 +978,7 @@ async fn query_udp(server: SocketAddr, query: &[u8]) -> io::Result<Vec<u8>> {
         "[::]:0"
     };
     let socket = UdpSocket::bind(bind_addr).await?;
+    crate::egress::bind(&socket,server)?;
     socket.connect(server).await?;
     timeout(DNS_TIMEOUT, socket.send(query))
         .await
