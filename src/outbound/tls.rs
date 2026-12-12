@@ -22,21 +22,75 @@ impl<T: AsyncRead + AsyncWrite + Send + Unpin> AsyncStream for T {}
 
 pub type BoxStream = Box<dyn AsyncStream>;
 
-pub async fn connect_tcp(host: &str, port: u16, dns: &DnsResolver) -> io::Result<TcpStream> {
-    let addrs = dns.resolve(host, port).await?;
-    let mut last_err = None;
-    for addr in addrs {
-        match TcpStream::connect(addr).await {
-            Ok(stream) => {
-                let _ = stream.set_nodelay(true);
-                return Ok(stream);
-            }
-            Err(err) => last_err = Some(err),
+tokio::task_local! {
+    pub(super) static PROBE_STAGE: std::sync::Arc<std::sync::Mutex<String>>;
+}
+
+pub(super) fn stage(value: impl Into<String>) {
+    let _ = PROBE_STAGE.try_with(|stage| *stage.lock().unwrap() = value.into());
+}
+
+async fn stagger<F, Fut>(addresses: Vec<std::net::SocketAddr>, dial: F) -> io::Result<TcpStream>
+where
+    F: Fn(std::net::SocketAddr) -> Fut,
+    Fut: std::future::Future<Output = io::Result<TcpStream>>,
+{
+    use futures_util::{stream::FuturesUnordered, StreamExt};
+    use tokio::time::{Duration, sleep, timeout};
+    let mut pending = FuturesUnordered::new();
+    let mut addresses = addresses.into_iter().peekable();
+    let mut last = io::Error::new(io::ErrorKind::NotFound, "no resolved addresses for upstream");
+    loop {
+        if let Some(addr) = addresses.next() {
+            let masked = match addr.ip() {
+                std::net::IpAddr::V4(v4) => format!("{}.{}.x.x", v4.octets()[0], v4.octets()[1]),
+                std::net::IpAddr::V6(v6) => format!("{:x}:…", v6.segments()[0]),
+            };
+            let label = format!("connecting {masked}");
+            stage(label.clone());
+            let dial_one = dial(addr);
+            pending.push(async move {
+                match timeout(Duration::from_millis(2500), dial_one).await {
+                    Ok(Ok(socket)) => Ok(socket),
+                    Ok(Err(e)) => Err(io::Error::new(e.kind(), format!("{label}: {e}"))),
+                    Err(_) => Err(io::Error::new(io::ErrorKind::TimedOut, format!("{label} timed out"))),
+                }
+            });
+        }
+        tokio::select! {
+            result = pending.next() => match result {
+                Some(Ok(stream)) => {
+                    let _ = stream.set_nodelay(true);
+                    return Ok(stream);
+                }
+                Some(Err(error)) => last = error,
+                None => return Err(last),
+            },
+            _ = sleep(Duration::from_millis(250)), if addresses.peek().is_some() => {}
         }
     }
-    Err(last_err.unwrap_or_else(|| {
-        io::Error::new(io::ErrorKind::NotFound, "no resolved addresses for upstream")
-    }))
+}
+
+pub async fn connect_tcp(host: &str, port: u16, dns: &DnsResolver) -> io::Result<TcpStream> {
+    stage("resolving <host>");
+    let addresses = dns.resolve(host, port).await
+        .map_err(|e| io::Error::new(e.kind(), "resolving <host> failed"))?;
+    stagger(addresses, TcpStream::connect).await
+}
+
+#[tokio::test]
+async fn stagger_skips_blackholed_first_address() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let good = listener.local_addr().unwrap();
+    let blackhole = "192.0.2.1:443".parse().unwrap();
+    let start = std::time::Instant::now();
+    let stream = stagger(vec![blackhole, good], |addr| async move {
+        if addr == blackhole { return std::future::pending().await; }
+        TcpStream::connect(addr).await
+    }).await.unwrap();
+    assert_eq!(stream.peer_addr().unwrap(), good);
+    assert!(start.elapsed() < std::time::Duration::from_secs(3));
+    println!("stagger success in {:?}", start.elapsed());
 }
 
 #[derive(Debug)]

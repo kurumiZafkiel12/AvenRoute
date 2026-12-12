@@ -490,6 +490,7 @@ impl OutboundManager {
         let sni = cfg.sni.as_deref().filter(|name| !name.is_empty()).unwrap_or(&cfg.server);
         let stream = timeout(Duration::from_secs(10), async {
             let base = self.dial_transport(cfg, depth).await?;
+            tls::stage("tls handshake");
             if let Some(opts) = &cfg.reality_opts {
                 let key = opts.public_key.as_deref().ok_or_else(|| {
                     io::Error::new(io::ErrorKind::InvalidInput, "AnyTLS REALITY requires a public key")
@@ -516,6 +517,7 @@ impl OutboundManager {
             }
         })
         .await??;
+        tls::stage("anytls auth");
         client.start(stream, password, address).await
     }
 
@@ -736,14 +738,14 @@ impl OutboundManager {
         let deadline = Duration::from_millis(timeout_ms.clamp(200, 15_000));
         let start = Instant::now();
 
-        let mut stage = "opening proxy connection";
+        let stage = Arc::new(std::sync::Mutex::new(String::from("opening proxy connection")));
         let probe = async {
             let mut stream = self.connect(name, &target).await?;
             if use_tls {
-                stage = "negotiating TLS with the probe destination";
+                tls::stage("negotiating TLS with the probe destination");
                 stream = tls::wrap_tls(stream, &host, false, &[]).await?;
             }
-            stage = "writing the HTTP probe";
+            tls::stage("writing the HTTP probe");
 
             let host_header = if (use_tls && port == 443) || (!use_tls && port == 80) {
                 host.clone()
@@ -757,7 +759,7 @@ impl OutboundManager {
             stream.write_all(req.as_bytes()).await?;
             stream.flush().await?;
 
-            stage = "waiting for HTTP response from the probe destination";
+            tls::stage("waiting for HTTP response from the probe destination");
             let mut buf = [0u8; 256];
             let mut used = 0;
             loop {
@@ -783,12 +785,17 @@ impl OutboundManager {
             Ok(())
         };
 
-        timeout(deadline, probe).await.map_err(|_| {
+        timeout(deadline, tls::PROBE_STAGE.scope(stage.clone(), probe)).await.map_err(|_| {
             io::Error::new(
                 io::ErrorKind::TimedOut,
-                format!("delay probe timed out while {stage}"),
+                format!("delay probe timed out while {}", stage.lock().unwrap()),
             )
-        })??;
+        })?.map_err(|error| {
+            let phase = if error.to_string().contains("AnyTLS peer rejected") {
+                "anytls auth".to_owned()
+            } else { stage.lock().unwrap().clone() };
+            io::Error::new(error.kind(), format!("{phase}: {error}"))
+        })?;
 
         let elapsed = start.elapsed().as_millis().min(u128::from(u16::MAX)) as u16;
         if let Ok(mut delays) = self.delays.write() {
