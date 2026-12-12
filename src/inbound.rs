@@ -8,7 +8,7 @@ use std::time::Duration;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, copy_bidirectional};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, copy_bidirectional_with_sizes};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::time::timeout;
 
@@ -124,6 +124,16 @@ impl ConnectionTracker {
     }
 }
 
+// Most streams are downstream-heavy. Keep the upload buffer small for
+// long-lived idle tunnels. See examples/relay_profile.rs for the call counts.
+async fn relay<A, B>(client: &mut A, upstream: &mut B) -> io::Result<(u64, u64)>
+where
+    A: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    B: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    copy_bidirectional_with_sizes(client, upstream, 8 * 1024, 32 * 1024).await
+}
+
 pub async fn handle(
     stream: TcpStream,
     inbound: Inbound,
@@ -142,7 +152,7 @@ pub async fn handle(
             let id = tracker.register(&target, &name, "tcp");
             let mut cancel = tracker.subscribe_cancel();
             let result = tokio::select! {
-                r = copy_bidirectional(&mut client, &mut upstream) => r,
+                r = relay(&mut client, &mut upstream) => r,
                 _ = cancel.changed() => Ok((0, 0)),
             };
             let (up,down) = result.as_ref().copied().unwrap_or_default();
@@ -237,7 +247,7 @@ async fn handle_socks5(
             let conn_id = tracker.register(&target, &outbound_name, "tcp");
             let mut cancel_rx = tracker.subscribe_cancel();
             let copy_res = tokio::select! {
-                res = copy_bidirectional(client, &mut upstream) => res,
+                res = relay(client, &mut upstream) => res,
                 _ = cancel_rx.changed() => Ok((0, 0)),
             };
             let (up, down) = copy_res.as_ref().copied().unwrap_or((0, 0));
@@ -556,7 +566,7 @@ async fn handle_http(
             let conn_id = tracker.register(&target, &outbound_name, "tcp");
             let mut cancel_rx = tracker.subscribe_cancel();
             let copy_res = tokio::select! {
-                res = copy_bidirectional(client, &mut upstream) => res,
+                res = relay(client, &mut upstream) => res,
                 _ = cancel_rx.changed() => Ok((0, 0)),
             };
             let (up, down) = copy_res.as_ref().copied().unwrap_or((0, 0));
@@ -587,7 +597,7 @@ async fn handle_http(
             let conn_id = tracker.register(&target, &outbound_name, "tcp");
             let mut cancel_rx = tracker.subscribe_cancel();
             let copy_res = tokio::select! {
-                res = copy_bidirectional(client, &mut upstream) => res,
+                res = relay(client, &mut upstream) => res,
                 _ = cancel_rx.changed() => Ok((0, 0)),
             };
             let (up, down) = copy_res.as_ref().copied().unwrap_or((0, 0));
