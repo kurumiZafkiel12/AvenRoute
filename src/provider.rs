@@ -78,19 +78,25 @@ pub(crate) fn read_bounded_text(path: &Path, limit: usize) -> io::Result<String>
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
 }
 
-fn write_provider_cache(path: &Path, text: &str) -> io::Result<()> {
-    match fs::metadata(path) {
-        Ok(metadata) => { require_regular(metadata)?; }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            if let Some(parent) = path.parent() {
-                fs::create_dir_all(parent)?;
-            }
-        }
-        Err(err) => return Err(err),
+fn write_provider_cache(path:&Path, bytes:&[u8])->io::Result<()> {
+    if let Some(parent)=path.parent(){fs::create_dir_all(parent)?;}
+    if let Ok(metadata)=fs::symlink_metadata(path){require_regular(metadata)?;}
+    let tmp=path.with_extension(format!("cache-{:016x}.tmp",rand::random::<u64>()));
+    let mut options=OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)] {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
     }
-    let (mut file, _) = open_regular(path, OpenOptions::new().write(true).create(true).truncate(false))?;
-    file.set_len(0)?;
-    file.write_all(text.as_bytes())
+    let mut file=options.open(&tmp)?;
+    let result=(||{
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp,path)
+    })();
+    if result.is_err(){let _=fs::remove_file(tmp);}
+    result
 }
 
 #[derive(Deserialize)]
@@ -132,7 +138,7 @@ pub(crate) async fn load_all_with_work(
         .run(|| {
             reqwest::Client::builder()
                 .timeout(PROVIDER_TIMEOUT)
-                .user_agent("AvenRoute/0.1.1 (Mihomo/sing-box compatible)")
+                .user_agent("AvenRoute/0.1.9 (Mihomo/sing-box compatible)")
                 .build()
                 .map_err(io::Error::other)
         })
@@ -143,66 +149,34 @@ pub(crate) async fn load_all_with_work(
     let mut warnings = Vec::new();
 
     for (name, cfg) in proxy_providers {
-        match fetch_provider_content(
-            &client,
-            &cfg.provider_type,
-            cfg.url.as_deref(),
-            cfg.path.as_deref(),
-            base_dir,
-            work,
-        )
-        .await
-        {
-            Ok(content) => match work.run({
-                let filter = cfg.filter.clone();
-                move || parse_proxy_provider(&content, filter.as_deref(), strict)
-            }).await {
-                Ok(proxies) => {
-                    proxy_sets.insert(name.clone(), proxies);
-                }
-                Err(err) => warnings.push(format!("proxy-provider `{name}` parse error: {err}")),
-            },
-            Err(err) => warnings.push(format!("proxy-provider `{name}` load error: {err}")),
+        let filter=cfg.filter.clone();
+        let result=fetch_provider_content(&client,&cfg.provider_type,cfg.url.as_deref(),cfg.path.as_deref(),base_dir,work,move |bytes|{
+            parse_proxy_provider(text(bytes)?,filter.as_deref(),strict)
+        }).await;
+        match result {
+            Ok(proxies)=>{proxy_sets.insert(name.clone(),proxies);}
+            Err(err)=>warnings.push(format!("proxy-provider `{name}` load or parse error: {err}")),
         }
-        if strict && let Some(warning) = warnings.first() {
-            return Err(strict_policy_error(warning));
-        }
+        if strict && let Some(warning)=warnings.first(){return Err(strict_policy_error(warning))}
     }
-
-    for (name, cfg) in rule_providers {
-        let behavior = cfg.behavior.as_deref().unwrap_or("classical");
-        if strict && (!matches!(behavior.to_ascii_lowercase().as_str(), "classical" | "domain" | "ipcidr")
-            || !matches!(cfg.format.as_deref(), None | Some("yaml" | "text")))
-        {
-            return Err(strict_policy_error(format!("rule-provider `{name}` has unsupported behavior or format")));
-        }
-        match fetch_provider_content(
-            &client,
-            &cfg.provider_type,
-            cfg.url.as_deref(),
-            cfg.path.as_deref(),
-            base_dir,
-            work,
-        )
-        .await
-        {
-            Ok(content) => {
-                let behavior = behavior.to_owned();
-                let format = cfg.format.clone();
-                let rules = work.run(move || {
-                    if strict {
-                        parse_strict_rule_provider(&content, &behavior, format.as_deref())
-                    } else {
-                        Ok(parse_rule_provider(&content, &behavior))
-                    }
-                }).await.map_err(|err| strict_policy_error(format!("rule-provider `{name}`: {err}")))?;
-                rule_sets.insert(name.clone(), rules);
+    for (name,cfg) in rule_providers {
+        let behavior=cfg.behavior.as_deref().unwrap_or("classical").to_ascii_lowercase();
+        let format=cfg.format.as_deref().map(str::to_ascii_lowercase);
+        let result=fetch_provider_content(&client,&cfg.provider_type,cfg.url.as_deref(),cfg.path.as_deref(),base_dir,work,move |bytes|{
+            if format.as_deref()==Some("mrs"){
+                return Ok(vec![RawRule::Mrs(Arc::new(crate::mrs::Set::read(bytes,&behavior)?))])
             }
-            Err(err) => warnings.push(format!("rule-provider `{name}` load error: {err}")),
+            if !matches!(behavior.as_str(),"classical"|"domain"|"ipcidr") || !matches!(format.as_deref(),None|Some("yaml"|"text")){
+                return Err(io::Error::new(io::ErrorKind::InvalidInput,"unsupported behavior or format"))
+            }
+            if strict {parse_strict_rule_provider(text(bytes)?,&behavior,format.as_deref())}
+            else {Ok(parse_rule_provider(text(bytes)?,&behavior))}
+        }).await;
+        match result {
+            Ok(rules)=>{rule_sets.insert(name.clone(),rules);}
+            Err(err)=>warnings.push(format!("rule-provider `{name}` load or parse error: {err}")),
         }
-        if strict && let Some(warning) = warnings.first() {
-            return Err(strict_policy_error(warning));
-        }
+        if strict && let Some(warning)=warnings.first(){return Err(strict_policy_error(warning))}
     }
 
     Ok(LoadedProviders {
@@ -212,57 +186,42 @@ pub(crate) async fn load_all_with_work(
     })
 }
 
-async fn fetch_provider_content(
-    client: &reqwest::Client,
-    provider_type: &str,
-    url: Option<&str>,
-    path: Option<&str>,
-    base_dir: Option<&Path>,
-    work: &BlockingWork,
-) -> io::Result<String> {
-    let resolved_path = path.map(|p| resolve_path(p, base_dir));
-
-    if provider_type.eq_ignore_ascii_case("file") {
-        let file_path = resolved_path.ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidInput, "file provider missing `path`")
-        })?;
-        return work.run(move || read_bounded_text(&file_path, MAX_PROVIDER_BYTES)).await;
-    }
-
-    if provider_type.eq_ignore_ascii_case("http") {
-        if let Some(url) = url {
-            match client.get(url).send().await {
-                Ok(resp) if resp.status().is_success() => {
-                    if let Ok(text) = read_provider_response(resp).await {
-                        return match resolved_path {
-                            Some(cache_path) => work.run(move || {
-                                let _ = write_provider_cache(&cache_path, &text);
-                                Ok(text)
-                            }).await,
-                            None => Ok(text),
-                        };
-                    }
-                }
-                _ => {}
-            }
-        }
-        // Fallback to local cached file if remote fetch failed
-        if let Some(cache_path) = resolved_path {
-            return work.run(move || read_bounded_text(&cache_path, MAX_PROVIDER_BYTES)).await;
-        }
-        return Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            "failed to fetch HTTP provider and no cache available",
-        ));
-    }
-
-    Err(io::Error::new(
-        io::ErrorKind::InvalidInput,
-        format!("unsupported provider type `{provider_type}`"),
-    ))
+fn text(bytes:&[u8])->io::Result<&str>{
+    std::str::from_utf8(bytes).map_err(|e|io::Error::new(io::ErrorKind::InvalidData,e))
 }
 
-async fn read_provider_response(mut response: reqwest::Response) -> io::Result<String> {
+async fn fetch_provider_content<T:Send+'static>(
+    client:&reqwest::Client, kind:&str,url:Option<&str>,path:Option<&str>,base:Option<&Path>,
+    work:&BlockingWork,parse:impl Fn(&[u8])->io::Result<T>+Send+'static
+)->io::Result<T>{
+    let cache=path.map(|p|resolve_path(p,base));
+    let remote=if kind.eq_ignore_ascii_case("http"){
+        let url=url.ok_or_else(||io::Error::new(io::ErrorKind::InvalidInput,"HTTP provider missing URL"))?;
+        match client.get(url).send().await{
+            Ok(resp) if resp.status().is_success()=>Some(read_provider_response(resp).await),
+            _=>Some(Err(io::Error::other("HTTP provider download failed"))),
+        }
+    }else if kind.eq_ignore_ascii_case("file"){None}
+    else{return Err(io::Error::new(io::ErrorKind::InvalidInput,"unsupported provider type"))};
+    work.run(move||{
+        if let Some(download)=remote{
+            match download.and_then(|bytes|Ok((parse(&bytes)?,bytes))){
+                Ok((value,bytes))=>{
+                    if let Some(path)=cache && let Err(e)=write_provider_cache(&path,&bytes){eprintln!("[warn] provider cache: {e}")}
+                    return Ok(value)
+                }
+                Err(e)=>{
+                    if !cache.as_ref().is_some_and(|p|p.is_file()){return Err(e)}
+                    eprintln!("[warn] {e}; trying last cached provider");
+                }
+            }
+        }
+        let path=cache.ok_or_else(||io::Error::new(io::ErrorKind::InvalidInput,"file provider missing path"))?;
+        parse(&read_bounded_file(&path,MAX_PROVIDER_BYTES)?)
+    }).await
+}
+
+async fn read_provider_response(mut response: reqwest::Response) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(io::Error::other)? {
         if chunk.len() > MAX_PROVIDER_BYTES - bytes.len() {
@@ -270,8 +229,7 @@ async fn read_provider_response(mut response: reqwest::Response) -> io::Result<S
         }
         bytes.extend_from_slice(&chunk);
     }
-    // Preserve reqwest's default UTF-8 loss replacement (charset feature disabled).
-    Ok(String::from_utf8(bytes).unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned()))
+    Ok(bytes)
 }
 
 fn resolve_path(raw: &str, base_dir: Option<&Path>) -> PathBuf {

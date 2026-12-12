@@ -90,6 +90,7 @@ pub struct AppConfig {
 
 #[derive(Debug, Clone)]
 pub enum RawRule {
+    Mrs(std::sync::Arc<crate::mrs::Set>),
     /// Structured rule from TOML or parsed provider
     Structured {
         kind: String,

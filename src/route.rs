@@ -62,6 +62,7 @@ pub(crate) use predicate::Sites;
 use predicate::Predicate;
 
 enum RuleStage {
+    Mrs(Arc<crate::mrs::Set>,String,bool),
     Condition(Predicate,String),
     DomainExact(HashMap<String, (String,usize)>),
     DomainSuffix(SuffixTrie),
@@ -138,6 +139,7 @@ impl Router {
             let first_summary = 0;
             let before = warnings.len();
             let line = match &raw {
+                RawRule::Mrs(_) => return Err(strict_policy_error("MRS requires a named provider")),
                 RawRule::Mihomo(s) => s.clone(),
                 RawRule::Structured{kind,value,target,..} => format!("{kind},{value},{target}"),
             };
@@ -282,6 +284,18 @@ impl Router {
         for (number,stage) in self.stages.iter().enumerate() {
             *index=self.indices[number];
             match stage {
+                RuleStage::Mrs(set,name,no_resolve)=>{
+                    let hit=match set.as_ref(){
+                        crate::mrs::Set::Domains{..}=>host.is_some_and(|h|set.domain(h)),
+                        crate::mrs::Set::Ranges(_)=>{
+                            if cached_ips.is_none() && !no_resolve {
+                                cached_ips=self.outbounds.dns().resolve(&effective_target.dns_name(),port).await.ok();
+                            }
+                            cached_ips.as_ref().is_some_and(|ips|ips.iter().any(|a|set.ip(a.ip())))
+                        }
+                    };
+                    if hit {return (name.clone(),effective_target,cached_ips)}
+                }
                 RuleStage::Condition(predicate,name) => {
                     let mut result=predicate.eval(host,port,udp,cached_ips.as_deref(),&self.geoip);
                     if result.is_none(){
@@ -418,6 +432,7 @@ fn compile_raw_rule(
     strict: bool,
 ) {
     let (kind, value, target, no_resolve) = match raw {
+        RawRule::Mrs(_) => return,
         RawRule::Structured {
             kind,
             value,
@@ -460,7 +475,7 @@ fn compile_raw_rule(
             } else if parts.len() >= 3 {
                 if strict && (parts[1].is_empty() || parts[2].is_empty()
                     || (parts.len() > 3 && !(parts.len() == 4
-                        && allows_no_resolve(&kind)
+                        && (allows_no_resolve(&kind) || kind=="RULE-SET")
                         && parts[3].eq_ignore_ascii_case("no-resolve"))))
                 {
                     warnings.push(format!("malformed {kind} rule: empty field or unsupported modifier"));
@@ -496,6 +511,11 @@ fn compile_raw_rule(
                 });
                 let mut usable=false;
                 for pr in provider_rules {
+                    if let RawRule::Mrs(set)=pr{
+                        stages.push(RuleStage::Mrs(set.clone(),target.clone(),no_resolve));
+                        usable=true;
+                        continue;
+                    }
                     let mut expanded=Vec::new();
                     compile_raw_rule(
                         pr.clone(),

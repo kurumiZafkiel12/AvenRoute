@@ -1,3 +1,4 @@
+mod mrs;
 mod target;
 mod redir;
 #[cfg(feature="full")]
