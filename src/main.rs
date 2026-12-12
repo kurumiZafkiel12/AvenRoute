@@ -1,4 +1,5 @@
 mod target;
+mod redir;
 #[cfg(feature="full")]
 include!("full.rs");
 #[cfg(all(feature="lite", not(feature="full")))]

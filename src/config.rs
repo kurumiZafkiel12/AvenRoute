@@ -67,6 +67,7 @@ pub struct AppConfig {
     pub strict_routing: bool,
     pub socks5: Option<SocketAddr>,
     pub http_connect: Option<SocketAddr>,
+    pub redir: Option<SocketAddr>,
     pub mixed: Option<SocketAddr>,
     pub allow_lan: bool,
     pub mode: RouteMode,
@@ -478,6 +479,8 @@ struct MihomoYamlConfig {
     socks_port: Option<u16>,
     #[serde(default, rename = "mixed-port", deserialize_with = "deserialize_port_opt")]
     mixed_port: Option<u16>,
+    #[serde(default, rename="redir-port", deserialize_with="deserialize_port_opt")]
+    redir_port: Option<u16>,
     #[serde(default, rename = "allow-lan", deserialize_with = "deserialize_null_default")]
     allow_lan: bool,
     #[serde(default, rename = "bind-address")]
@@ -600,6 +603,7 @@ fn parse_legacy_toml(content: &str) -> io::Result<AppConfig> {
         strict_routing: false,
         socks5: Some(legacy.socks5),
         http_connect: Some(legacy.http_connect),
+        redir: None,
         mixed: None,
         allow_lan: false,
         mode: RouteMode::Rule,
@@ -640,7 +644,11 @@ fn parse_mihomo_yaml(content: &str) -> io::Result<AppConfig> {
     let socks5 = yaml.socks_port.map(|p| SocketAddr::new(bind_ip, p));
     let http_connect = yaml.port.map(|p| SocketAddr::new(bind_ip, p));
 
-    if mixed.is_none() && socks5.is_none() && http_connect.is_none() {
+    let redir = yaml.redir_port.map(|p| SocketAddr::new(bind_ip,p));
+    if redir.is_some_and(|a| !cfg!(target_os="linux") || !a.is_ipv4() || a.port()==0) {
+        return Err(io::Error::new(io::ErrorKind::Unsupported,"redir-port requires Linux IPv4 TCP"));
+    }
+    if redir.is_none() && mixed.is_none() && socks5.is_none() && http_connect.is_none() {
         mixed = Some(SocketAddr::new(bind_ip, 7890));
         warnings.push("no inbound port specified; defaulting mixed-port to 7890".to_owned());
     }
@@ -736,6 +744,7 @@ fn parse_mihomo_yaml(content: &str) -> io::Result<AppConfig> {
         strict_routing: strict,
         socks5,
         http_connect,
+        redir,
         mixed,
         allow_lan: yaml.allow_lan,
         mode,
@@ -1105,6 +1114,7 @@ fn parse_singbox_json(content: &str) -> io::Result<AppConfig> {
         strict_routing: false,
         socks5,
         http_connect,
+        redir: None,
         mixed,
         allow_lan,
         mode: RouteMode::Rule,

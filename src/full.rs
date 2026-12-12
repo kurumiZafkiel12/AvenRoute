@@ -96,12 +96,20 @@ async fn main() -> Result<(), Box<dyn Error>> {
         Some(addr) => Some(TcpListener::bind(addr).await?),
         None => None,
     };
+    let redir_listener = match cfg.redir {
+        Some(addr) => Some(TcpListener::bind(addr).await?),
+        None => None,
+    };
     let api_listener = match cfg.external_controller {
         Some(addr) => Some(TcpListener::bind(addr).await?),
         None => None,
     };
 
     let mut blocked_local_ports = Vec::new();
+    if let Some(l) = &redir_listener {
+        blocked_local_ports.push(l.local_addr()?.port());
+        println!("Redir listening on {}", l.local_addr()?);
+    }
     let dns_listener = DnsListener::bind(&cfg.dns).await?;
     if let Some(l) = &dns_listener {
         blocked_local_ports.push(l.local_addr()?.port());
@@ -277,6 +285,13 @@ async fn main() -> Result<(), Box<dyn Error>> {
         let a = Arc::clone(&auth);
         let t = Arc::clone(&tracker);
         servers.spawn(async move { serve_inbound(l, Inbound::Mixed, r, s, a, t).await });
+    }
+    if let Some(l) = redir_listener {
+        let r = Arc::clone(&shared_router);
+        let s = Arc::clone(&slots);
+        let a = Arc::clone(&auth);
+        let t = Arc::clone(&tracker);
+        servers.spawn(async move { serve_inbound(l, Inbound::Redir, r, s, a, t).await });
     }
     if let Some(l) = api_listener {
         let state = Arc::new(ApiState {

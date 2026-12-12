@@ -37,6 +37,7 @@ struct Config {
     socks_port: Option<u16>,
     #[serde(default)]
     mixed_port: Option<u16>,
+    redir_port: Option<u16>,
     #[serde(default)]
     proxies: Vec<Node>,
     rules: Vec<String>,
@@ -157,6 +158,7 @@ impl Policy {
 enum Input {
     Socks,
     Mixed,
+    Redir,
 }
 async fn handshake(s: &mut TcpStream, input: Input) -> io::Result<(Target, bool)> {
     let first = s.read_u8().await?;
@@ -208,6 +210,12 @@ async fn handshake(s: &mut TcpStream, input: Input) -> io::Result<(Target, bool)
     }
 }
 async fn relay(mut s: TcpStream, input: Input, p: &Policy) -> io::Result<()> {
+    if input == Input::Redir {
+        let target = redir::original(&s)?;
+        let mut peer = timeout(Duration::from_secs(10), p.open(&target)).await??;
+        tokio::io::copy_bidirectional(&mut s, &mut peer).await?;
+        return Ok(());
+    }
     let (t, socks) = timeout(Duration::from_secs(10), handshake(&mut s, input)).await??;
     let result = timeout(Duration::from_secs(10), p.open(&t))
         .await
@@ -243,10 +251,26 @@ async fn main() -> io::Result<()> {
     let inputs = [
         (cfg.socks_port, Input::Socks),
         (cfg.mixed_port, Input::Mixed),
+        (cfg.redir_port, Input::Redir),
     ];
     let policy = Arc::new(Policy::compile(cfg)?);
     if inputs.iter().all(|(p, _)| p.is_none()) || inputs.iter().any(|(p, _)| *p == Some(0)) {
         return Err(bad());
+    }
+    if cfg!(not(target_os = "linux")) && inputs[2].0.is_some() {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "redir-port requires Linux",
+        ));
+    }
+    if mode == "--firewall" {
+        println!("{}", inputs[2].0.ok_or_else(bad)?);
+        for n in &policy.nodes {
+            if n.server.is_ipv4() {
+                println!("{}", n.server)
+            }
+        }
+        return Ok(());
     }
     if mode == "--check" {
         return Ok(());
@@ -258,13 +282,23 @@ async fn main() -> io::Result<()> {
     let mut jobs = tokio::task::JoinSet::new();
     for (port, input) in inputs {
         let Some(port) = port else { continue };
-        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+        let addr = SocketAddr::from((
+            if input == Input::Redir {
+                [0; 4]
+            } else {
+                [127, 0, 0, 1]
+            },
+            port,
+        ));
         let listener = TcpListener::bind(addr).await?;
         let policy = policy.clone();
         let cap = cap.clone();
         jobs.spawn(async move {
             loop {
-                let (s, _) = match listener.accept().await {Ok(v)=>v,Err(e)=>return Err::<(),_>(e)};
+                let (s, _) = match listener.accept().await {
+                    Ok(v) => v,
+                    Err(e) => return Err::<(), _>(e),
+                };
                 let Ok(permit) = cap.clone().try_acquire_owned() else {
                     continue;
                 };
@@ -276,7 +310,6 @@ async fn main() -> io::Result<()> {
                     }
                 });
             }
-
         });
     }
     jobs.join_next().await.ok_or_else(bad)??

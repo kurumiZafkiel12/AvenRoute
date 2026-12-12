@@ -26,6 +26,7 @@ pub enum Inbound {
     Socks5,
     Http,
     Mixed,
+    Redir,
 }
 
 #[derive(Clone)]
@@ -135,6 +136,19 @@ pub async fn handle(
     let mut client = BufReader::new(stream);
 
     let effective = match inbound {
+        Inbound::Redir => {
+            let target = crate::redir::original(client.get_ref())?;
+            let (mut upstream, name) = timeout(CONNECT_TIMEOUT, router.connect(&target)).await??;
+            let id = tracker.register(&target, &name, "tcp");
+            let mut cancel = tracker.subscribe_cancel();
+            let result = tokio::select! {
+                r = copy_bidirectional(&mut client, &mut upstream) => r,
+                _ = cancel.changed() => Ok((0, 0)),
+            };
+            let (up,down) = result.as_ref().copied().unwrap_or_default();
+            tracker.unregister(id,up,down);
+            return result.map(|_|());
+        }
         Inbound::Socks5 => Inbound::Socks5,
         Inbound::Http => Inbound::Http,
         Inbound::Mixed => {
@@ -153,7 +167,7 @@ pub async fn handle(
     match effective {
         Inbound::Socks5 => handle_socks5(&mut client, peer_ip, router, auth, tracker).await,
         Inbound::Http => handle_http(&mut client, router, auth, tracker).await,
-        Inbound::Mixed => unreachable!(),
+        Inbound::Redir | Inbound::Mixed => unreachable!(),
     }
 }
 
