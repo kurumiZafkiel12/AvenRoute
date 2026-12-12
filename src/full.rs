@@ -142,25 +142,16 @@ async fn main() -> Result<(), Box<dyn Error>> {
     };
 
     #[cfg(windows)]
-    let mut capture_warnings = Vec::<String>::new();
-    #[cfg(windows)]
-    if tun_enabled {
-        tun::validate_capture(&cfg, providers.proxy_sets.values().flatten()).await?;
-        if !cfg.tun.route_addresses.is_empty() {
-            if !check_only { egress::enable()?; }
-            if cfg.rules.iter().any(|r|match r{
-                config::RawRule::Mrs(_)=>false,
-                config::RawRule::Structured{kind,target,..}=>matches!(kind.to_ascii_uppercase().as_str(),"GEOIP"|"GEOSITE") && target.eq_ignore_ascii_case("DIRECT"),
-                config::RawRule::Mihomo(s)=>{let mut it=s.split(',').map(str::trim);
-                    matches!(it.next().unwrap_or_default().to_ascii_uppercase().as_str(),"GEOIP"|"GEOSITE") && it.nth(1).is_some_and(|t|t.eq_ignore_ascii_case("DIRECT"))}
-            }){
-                let note = if check_only { "未打开网卡" } else { "已启用出站绑定" };
-                let message = format!("无法静态校验 GEOIP/GEOSITE→DIRECT 与捕获网段的冲突（{note}）");
-                eprintln!("[warn] {message}");
-                capture_warnings.push(message);
-            }
+    let capture_warnings = if tun_enabled && cfg.tun.auto_route && !cfg.tun.route_addresses.is_empty() {
+        let warnings = tun::validate_capture(&cfg.tun, &cfg, &providers.proxy_sets, check_only).await?;
+        if !check_only { egress::enable()?; }
+        for warning in &warnings {
+            eprintln!("[warn] {warning}");
         }
-    }
+        warnings
+    } else {
+        Vec::new()
+    };
     // A check still loads providers and compiles the complete routing policy.
     async fn bind_tcp(addr: Option<std::net::SocketAddr>, check: bool) -> io::Result<Option<TcpListener>> {
         match addr {
@@ -333,6 +324,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
             http_port,
             source_format: RwLock::new(cfg.source_format),
             warnings: RwLock::new(all_warnings),
+            #[cfg(windows)]
+            active_tun: tun_enabled.then_some(cfg.tun),
             blocked_local_ports,
         });
         servers.spawn(async move { api::serve(l, state).await });

@@ -401,12 +401,15 @@ fn check_range(prefix: ipnet::IpNet, other: ipnet::IpNet, source: &str) -> io::R
 }
 
 #[cfg(windows)]
-pub(crate) async fn validate_capture<'a>(
-    cfg: &'a crate::config::AppConfig,
-    providers: impl Iterator<Item = &'a crate::config::ProxyConfig>,
-) -> io::Result<()> {
-    let routes = windows_route_prefixes(&cfg.tun)?;
-    if routes.is_empty() { return Ok(()); }
+pub(crate) async fn validate_capture(
+    active: &TunConfig,
+    cfg: &crate::config::AppConfig,
+    providers: &std::collections::HashMap<String, Vec<crate::config::ProxyConfig>>,
+    check_only: bool,
+) -> io::Result<Vec<String>> {
+    let routes = windows_route_prefixes(active)?;
+    let mut warnings = Vec::new();
+    if routes.is_empty() { return Ok(warnings); }
     let mut ranges = vec![
         ("TUN IPv4", "198.18.0.0/15".parse::<ipnet::IpNet>().unwrap()),
         ("TUN IPv6", "fd00:a7e0:726f::/64".parse().unwrap()),
@@ -419,6 +422,21 @@ pub(crate) async fn validate_capture<'a>(
     }
     for rule in &cfg.rules {
         use crate::config::RawRule;
+        let dynamic_direct = |kind: &str, target: &str| {
+            matches!(kind.to_ascii_uppercase().as_str(), "GEOIP" | "GEOSITE")
+                && target.eq_ignore_ascii_case("DIRECT")
+        };
+        if warnings.is_empty() && match rule {
+            RawRule::Structured { kind, target, .. } => dynamic_direct(kind, target),
+            RawRule::Mihomo(raw) => {
+                let mut fields = raw.split(',').map(str::trim);
+                dynamic_direct(fields.next().unwrap_or_default(), fields.nth(1).unwrap_or_default())
+            }
+            RawRule::Mrs(_) => false,
+        } {
+            let note = if check_only { "未打开网卡" } else { "已启用出站绑定" };
+            warnings.push(format!("无法静态校验 GEOIP/GEOSITE→DIRECT 与捕获网段的冲突（{note}）"));
+        }
         let value = match rule {
             RawRule::Structured { kind, value, target, .. }
                 if kind.to_ascii_lowercase().contains("cidr") && target.eq_ignore_ascii_case("DIRECT") => Some(value.as_str()),
@@ -440,8 +458,8 @@ pub(crate) async fn validate_capture<'a>(
         for &other in routes.range(..route) { check_range(route, other, "其他捕获网段")?; }
     }
     let mut hosts = std::collections::BTreeSet::new();
-    for proxy in cfg.proxies.iter().chain(providers) {
-        hosts.insert(("代理服务器", proxy.server.clone()));
+    for proxy in cfg.proxies.iter().chain(providers.values().flatten()) {
+        hosts.insert((true, proxy.server.clone()));
     }
     let dns = &cfg.dns;
     for server in dns.nameserver.iter().chain(&dns.default_nameserver)
@@ -453,27 +471,29 @@ pub(crate) async fn validate_capture<'a>(
         } else if let Ok(url) = reqwest::Url::parse(server) {
             url.host_str().unwrap_or(server).trim_matches(['[', ']']).to_string()
         } else { server.clone() };
-        hosts.insert(("DNS", host));
+        hosts.insert((false, host));
     }
     use futures_util::{stream, StreamExt};
-    let mut checks = stream::iter(hosts).map(|(source, host)| async move {
+    async fn resolve((is_proxy, host): (bool, String)) -> (bool, String, Vec<std::net::SocketAddr>) {
         let result = tokio::time::timeout(std::time::Duration::from_secs(2),
-            tokio::net::lookup_host((host.as_str(), 0))).await;
+            tokio::net::lookup_host((host.clone(), 0))).await;
         match result {
-            Ok(Ok(addresses)) => (source, host.clone(), addresses.collect::<Vec<_>>()),
-            _ => (source, host.clone(), vec![]),
+            Ok(Ok(addresses)) => (is_proxy, host, addresses.collect::<Vec<_>>()),
+            _ => (is_proxy, host, vec![]),
         }
-    }).buffer_unordered(12);
-    while let Some((source, host, addresses)) = checks.next().await {
+    }
+    let mut checks = stream::iter(hosts).map(resolve).buffer_unordered(12);
+    while let Some((is_proxy, host, addresses)) = checks.next().await {
+        let source = if is_proxy { "代理服务器" } else { "DNS" };
         if addresses.is_empty() {
             return Err(io::Error::new(io::ErrorKind::AddrNotAvailable,
-                format!("TUN 启动已阻止：无法解析 {source} {host}，无法排除网段冲突。请检查 DNS 或使用 IP 地址。")));
+                format!("TUN 配置已拒绝：无法解析 {source} {host}，无法排除网段冲突。请检查 DNS 或使用 IP 地址。")));
         }
         for address in addresses {
             for &route in &routes { check_range(route, address.ip().into(), source)?; }
         }
     }
-    Ok(())
+    Ok(warnings)
 }
 
 #[cfg(windows)]

@@ -37,6 +37,8 @@ pub struct ApiState {
     pub source_format: RwLock<String>,
     pub warnings: RwLock<Vec<String>>,
     pub blocked_local_ports: Vec<u16>,
+    #[cfg(windows)]
+    pub active_tun: Option<crate::config::TunConfig>,
 }
 
 impl ApiState {
@@ -260,7 +262,7 @@ async fn handle_client(
                 let deadline = Instant::now() + API_RELOAD_TIMEOUT;
                 let result = timeout_at(
                     deadline,
-                    reload_router_from_path(cfg_path, state.blocked_local_ports.clone(), current, &work),
+                    reload_router_from_path(cfg_path, &state, current, &work),
                 )
                 .await;
                 let reply = match result {
@@ -388,7 +390,7 @@ async fn handle_client(
 
 async fn reload_router_from_path(
     path: PathBuf,
-    blocked_local_ports: Vec<u16>,
+    state: &ApiState,
     current: Arc<Router>,
     work: &BlockingWork,
 ) -> io::Result<(Arc<Router>, String, Vec<String>)> {
@@ -408,6 +410,17 @@ async fn reload_router_from_path(
         work,
     )
     .await?;
+    // Reload replaces the routing policy, not the live adapter or OS routes.
+    #[cfg(windows)]
+    let cfg = if let Some(active) = &state.active_tun {
+        let mut cfg = cfg;
+        let warnings = crate::tun::validate_capture(active, &cfg, &providers.proxy_sets, false).await?;
+        cfg.warnings.extend(warnings);
+        cfg
+    } else {
+        cfg
+    };
+    let blocked_local_ports = state.blocked_local_ports.clone();
     work.run(move || build_reload_router(cfg, providers, path.parent(), blocked_local_ports, current)).await
 }
 
@@ -715,6 +728,8 @@ mod tests {
             source_format: RwLock::new(String::new()),
             warnings: RwLock::new(vec![]),
             blocked_local_ports: vec![],
+            #[cfg(windows)]
+            active_tun: None,
         })
     }
 
@@ -737,6 +752,34 @@ mod tests {
     fn reload_request(path: &Path) -> String {
         let body = json!({"path": path}).to_string();
         format!("PUT /configs HTTP/1.1\r\nContent-Length: {}\r\n\r\n{body}", body.len())
+    }
+
+    #[tokio::test]
+    async fn reload_validates_before_replacing_live_policy() {
+        let path = std::env::temp_dir().join(format!("avenroute-{:016x}.yaml", rand::random::<u64>()));
+        let state = test_state();
+        let slot = Arc::new(Semaphore::new(1));
+        let original = state.current_router();
+        let request = reload_request(&path);
+        let group = "{name: G, type: select, proxies: [DIRECT]}";
+        std::fs::write(&path, format!("proxy-groups: [{group},{group}]")).unwrap();
+        let reply = controller_request(&request, state.clone(), slot.clone()).await;
+        assert!(reply.contains("400 Bad Request") && reply.contains("duplicate"), "{reply}");
+        assert!(Arc::ptr_eq(&original, &state.current_router()));
+        #[cfg(windows)]
+        {
+            let mut captured = test_state();
+            Arc::get_mut(&mut captured).unwrap().active_tun = Some(serde_yaml::from_str(
+                "auto-route: true\nroute-address: [203.0.113.0/24]").unwrap());
+            std::fs::write(&path, "tun: {enable: false}\nrules: ['IP-CIDR,203.0.113.0/25,DIRECT']").unwrap();
+            let reply = controller_request(&request, captured, slot.clone()).await;
+            assert!(reply.contains("400 Bad Request") && reply.contains("DIRECT"), "{reply}");
+        }
+        std::fs::write(&path, "rules: ['DOMAIN,example.org,missing']").unwrap();
+        let reply = controller_request(&request, state.clone(), slot).await;
+        std::fs::remove_file(path).unwrap();
+        assert!(reply.contains("204 No Content"), "{reply}");
+        assert!(state.warnings.read().unwrap().iter().any(|w| w.contains("missing")));
     }
 
     #[tokio::test]
