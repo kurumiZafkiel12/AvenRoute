@@ -1,0 +1,38 @@
+#!/bin/sh
+set -eu
+nat() { iptables -w 5 -t nat "$@"; }
+clean() {
+    while nat -C PREROUTING -p tcp -j AVENROUTE 2>/dev/null; do
+        nat -D PREROUTING -p tcp -j AVENROUTE || return 1
+    done
+    if nat -L AVENROUTE -n >/dev/null 2>&1; then
+        nat -F AVENROUTE
+        nat -X AVENROUTE
+    fi
+}
+command -v iptables >/dev/null
+clean
+[ "$1" != --clean ] || exit 0
+lan=$1
+core=/usr/bin/AvenRoute
+cfg=/etc/avenroute.yaml
+if grep -q CHANGE-ME "$cfg"; then echo "Configure the SS node first" >&2; exit 1; fi
+data=$("$core" --firewall "$cfg")
+set -- $data
+port=$1
+shift
+"$core" -f "$cfg" &
+pid=$!
+trap 'trap - EXIT INT TERM; clean || :; kill "$pid" 2>/dev/null || :; wait "$pid" || :' EXIT
+trap 'exit 0' TERM INT
+sleep 1
+kill -0 "$pid"
+nat -N AVENROUTE
+nat -A AVENROUTE ! -i "$lan" -j RETURN
+nat -A AVENROUTE -m addrtype --dst-type LOCAL -j RETURN
+for addr in "$@" 0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.168.0.0/16 224.0.0.0/4 240.0.0.0/4; do
+    nat -A AVENROUTE -d "$addr" -j RETURN
+done
+nat -A AVENROUTE -p tcp -j REDIRECT --to-ports "$port"
+nat -A PREROUTING -p tcp -j AVENROUTE
+wait "$pid"
