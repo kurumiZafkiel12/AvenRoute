@@ -359,6 +359,10 @@ impl OutboundManager {
         leaf.eq_ignore_ascii_case("REJECT")
     }
 
+    pub(crate) fn has_target(&self, name: &str) -> bool {
+        self.lookup_entry(name).is_some()
+    }
+
     fn lookup_entry(&self, name: &str) -> Option<&OutboundEntry> {
         self.entries.get(name).or_else(|| {
             if name.eq_ignore_ascii_case("DIRECT") {

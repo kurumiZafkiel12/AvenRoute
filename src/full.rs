@@ -41,6 +41,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         }
         return Ok(());
     }
+    let check_only = args.first().is_some_and(|arg| arg == "--check");
     let config_path: Option<PathBuf> = match args.as_slice() {
         [] => None,
         [arg] if arg == "--version" || arg == "-v" => {
@@ -49,18 +50,18 @@ async fn main() -> Result<(), Box<dyn Error>> {
         }
         [arg] if arg == "--help" || arg == "-h" => {
             println!(
-                "usage: avenroute [-f config.yaml | config.toml]\n\
+                "usage: avenroute [-f FILE | --check FILE | FILE]\n\
                  Supports Mihomo/Clash YAML (.yaml/.yml) and legacy AvenRoute TOML (.toml).\n\
                  Omit the config path to use the built-in example."
             );
             return Ok(());
         }
-        [flag, path] if flag == "-f" || flag == "--config" => Some(PathBuf::from(path)),
-        [path] => Some(PathBuf::from(path)),
+        [flag, path] if matches!(flag.as_str(), "-f" | "--config" | "--check") => Some(PathBuf::from(path)),
+        [path] if !check_only => Some(PathBuf::from(path)),
         _ => {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "usage: avenroute [-f config.yaml | config.toml]",
+                "usage: avenroute [-f FILE | --check FILE | FILE]",
             )
             .into());
         }
@@ -76,6 +77,20 @@ async fn main() -> Result<(), Box<dyn Error>> {
     };
 
     let cfg = config::load_config(config_path.as_deref(), &source)?;
+    #[cfg(windows)]
+    let tun_enabled = match env::var("AVENROUTE_TUN_ENABLE").as_deref() {
+        Ok("1") => true,
+        Ok("0") => false,
+        _ => cfg.tun.enable,
+    };
+    #[cfg(not(windows))]
+    let tun_enabled = cfg.tun.enable;
+    if cfg.mixed.is_none() && cfg.socks5.is_none() && cfg.http_connect.is_none()
+        && cfg.redir.is_none() && !tun_enabled && !(cfg.dns.enable && cfg.dns.listen.is_some())
+    {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput,
+            "no inbound configured: specify mixed-port, socks-port, port, redir-port, DNS or TUN").into());
+    }
     for warning in &cfg.warnings {
         eprintln!("[warn] {warning}");
     }
@@ -84,71 +99,19 @@ async fn main() -> Result<(), Box<dyn Error>> {
         api::validate_bind(addr, cfg.secret.as_deref())?;
     }
 
-    // Bind listeners first so we know exact local ports (for loopback protection & API reporting)
-    let socks_listener = match cfg.socks5 {
-        Some(addr) => Some(TcpListener::bind(addr).await?),
-        None => None,
-    };
-    let http_listener = match cfg.http_connect {
-        Some(addr) => Some(TcpListener::bind(addr).await?),
-        None => None,
-    };
-    let mixed_listener = match cfg.mixed {
-        Some(addr) => Some(TcpListener::bind(addr).await?),
-        None => None,
-    };
-    let redir_listener = match cfg.redir {
-        Some(addr) => Some(TcpListener::bind(addr).await?),
-        None => None,
-    };
-    let api_listener = match cfg.external_controller {
-        Some(addr) => Some(TcpListener::bind(addr).await?),
-        None => None,
-    };
-
-    let mut blocked_local_ports = Vec::new();
-    if let Some(l) = &redir_listener {
-        blocked_local_ports.push(l.local_addr()?.port());
-        println!("Redir listening on {}", l.local_addr()?);
-    }
-    let dns_listener = DnsListener::bind(&cfg.dns).await?;
-    if let Some(l) = &dns_listener {
-        blocked_local_ports.push(l.local_addr()?.port());
-    }
-    let socks_port = if let Some(l) = &socks_listener {
-        let p = l.local_addr()?.port();
-        blocked_local_ports.push(p);
-        p
-    } else {
-        0
-    };
-    let http_port = if let Some(l) = &http_listener {
-        let p = l.local_addr()?.port();
-        blocked_local_ports.push(p);
-        p
-    } else {
-        0
-    };
-    let mixed_port = if let Some(l) = &mixed_listener {
-        let p = l.local_addr()?.port();
-        blocked_local_ports.push(p);
-        p
-    } else {
-        0
-    };
-    if let Some(l) = &api_listener {
-        blocked_local_ports.push(l.local_addr()?.port());
-    }
-
     // Load providers (proxy-providers & rule-providers)
     let providers = provider::load_all_providers(
         &cfg.proxy_providers,
         &cfg.rule_providers,
         base_dir.as_deref(),
         cfg.strict_routing,
+        check_only,
     )
     .await?;
-    cfg.validate_policy_outbounds(&providers.proxy_sets)?;
+    let policy_warnings = cfg.validate_policy_outbounds(&providers.proxy_sets)?;
+    for warning in &policy_warnings {
+        eprintln!("[warn] {warning}");
+    }
     for warning in &providers.warnings {
         eprintln!("[warn] {warning}");
     }
@@ -179,24 +142,68 @@ async fn main() -> Result<(), Box<dyn Error>> {
     };
 
     #[cfg(windows)]
-    let tun_enabled = match env::var("AVENROUTE_TUN_ENABLE").as_deref() {
-        Ok("1") => true,
-        Ok("0") => false,
-        _ => cfg.tun.enable,
-    };
-    #[cfg(windows)]
     if tun_enabled {
         tun::validate_capture(&cfg, providers.proxy_sets.values().flatten()).await?;
         if !cfg.tun.route_addresses.is_empty() {
-            egress::enable()?;
+            if !check_only { egress::enable()?; }
             if cfg.rules.iter().any(|r|match r{
                 config::RawRule::Mrs(_)=>false,
                 config::RawRule::Structured{kind,target,..}=>matches!(kind.to_ascii_uppercase().as_str(),"GEOIP"|"GEOSITE") && target.eq_ignore_ascii_case("DIRECT"),
                 config::RawRule::Mihomo(s)=>{let mut it=s.split(',').map(str::trim);
                     matches!(it.next().unwrap_or_default().to_ascii_uppercase().as_str(),"GEOIP"|"GEOSITE") && it.nth(1).is_some_and(|t|t.eq_ignore_ascii_case("DIRECT"))}
-            }){eprintln!("[warn] 无法静态校验 GEOIP/GEOSITE→DIRECT 与捕获网段的冲突（已启用出站绑定）");}
+            }){
+                let note = if check_only { "未打开网卡" } else { "已启用出站绑定" };
+                eprintln!("[warn] 无法静态校验 GEOIP/GEOSITE→DIRECT 与捕获网段的冲突（{note}）");
+            }
         }
     }
+    // A check still loads providers and compiles the complete routing policy.
+    async fn bind_tcp(addr: Option<std::net::SocketAddr>, check: bool) -> io::Result<Option<TcpListener>> {
+        match addr {
+            Some(addr) if !check => TcpListener::bind(addr).await.map(Some),
+            _ => Ok(None),
+        }
+    }
+    let socks_listener = bind_tcp(cfg.socks5, check_only).await?;
+    let http_listener = bind_tcp(cfg.http_connect, check_only).await?;
+    let mixed_listener = bind_tcp(cfg.mixed, check_only).await?;
+    let redir_listener = bind_tcp(cfg.redir, check_only).await?;
+    let api_listener = bind_tcp(cfg.external_controller, check_only).await?;
+
+    let mut blocked_local_ports = Vec::new();
+    if let Some(l) = &redir_listener {
+        blocked_local_ports.push(l.local_addr()?.port());
+        println!("Redir listening on {}", l.local_addr()?);
+    }
+    let dns_listener = if check_only { None } else { DnsListener::bind(&cfg.dns).await? };
+    if let Some(l) = &dns_listener {
+        blocked_local_ports.push(l.local_addr()?.port());
+    }
+    let socks_port = if let Some(l) = &socks_listener {
+        let p = l.local_addr()?.port();
+        blocked_local_ports.push(p);
+        p
+    } else {
+        0
+    };
+    let http_port = if let Some(l) = &http_listener {
+        let p = l.local_addr()?.port();
+        blocked_local_ports.push(p);
+        p
+    } else {
+        0
+    };
+    let mixed_port = if let Some(l) = &mixed_listener {
+        let p = l.local_addr()?.port();
+        blocked_local_ports.push(p);
+        p
+    } else {
+        0
+    };
+    if let Some(l) = &api_listener {
+        blocked_local_ports.push(l.local_addr()?.port());
+    }
+
     let sites = crate::route::Sites::load(&cfg, base_dir.as_deref(), &providers.rule_sets);
     let outbounds = Arc::new(OutboundManager::new(
         cfg.proxies,
@@ -224,11 +231,16 @@ async fn main() -> Result<(), Box<dyn Error>> {
     }
 
     let mut all_warnings = cfg.warnings;
+    all_warnings.extend(policy_warnings);
     all_warnings.extend(dns.warnings.clone());
     all_warnings.extend(providers.warnings);
     all_warnings.extend(outbounds.warnings.clone());
     all_warnings.extend(router.warnings.clone());
 
+    if check_only {
+        println!("OK {} ({} warnings)", cfg.source_format, all_warnings.len());
+        return Ok(());
+    }
     let shared_router = Arc::new(RwLock::new(Arc::clone(&router)));
     let tracker = Arc::new(ConnectionTracker::new());
     let auth: Arc<[AuthCredential]> = cfg.authentication.into();

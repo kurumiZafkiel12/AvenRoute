@@ -526,6 +526,9 @@ struct MihomoYamlConfig {
 
 pub fn load_config(path: Option<&Path>, content: &str) -> io::Result<AppConfig> {
     let content = content.strip_prefix('\u{feff}').unwrap_or(content);
+    if content.lines().all(|s| s.trim().is_empty() || s.trim_start().starts_with('#')) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "empty configuration: no inbound configured"));
+    }
     let ext = path
         .and_then(|p| p.extension())
         .and_then(|ext| ext.to_str())
@@ -630,7 +633,18 @@ fn parse_legacy_toml(content: &str) -> io::Result<AppConfig> {
     })
 }
 
+pub(crate) fn item_label(kind: &str, idx: usize, item: &serde_yaml::Value) -> String {
+    let mut label = format!("{kind} #{}", idx + 1);
+    if let Some(name) = item.get("name").and_then(serde_yaml::Value::as_str) {
+        label.push_str(&format!(" ({name:?})"));
+    }
+    label
+}
+
 fn parse_mihomo_yaml(content: &str) -> io::Result<AppConfig> {
+    if content.trim_start().starts_with('[') {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "YAML root must be a mapping"));
+    }
     let mut yaml: MihomoYamlConfig = serde_yaml::from_str(content)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("YAML parse error: {e}")))?;
 
@@ -658,7 +672,7 @@ fn parse_mihomo_yaml(content: &str) -> io::Result<AppConfig> {
     }
 
     let bind_ip = resolve_bind_ip(yaml.allow_lan, yaml.bind_address.as_deref())?;
-    let mut mixed = yaml.mixed_port.map(|p| SocketAddr::new(bind_ip, p));
+    let mixed = yaml.mixed_port.map(|p| SocketAddr::new(bind_ip, p));
     let socks5 = yaml.socks_port.map(|p| SocketAddr::new(bind_ip, p));
     let http_connect = yaml.port.map(|p| SocketAddr::new(bind_ip, p));
 
@@ -666,11 +680,6 @@ fn parse_mihomo_yaml(content: &str) -> io::Result<AppConfig> {
     if redir.is_some_and(|a| !cfg!(target_os="linux") || !a.is_ipv4() || a.port()==0) {
         return Err(io::Error::new(io::ErrorKind::Unsupported,"redir-port requires Linux IPv4 TCP"));
     }
-    if redir.is_none() && mixed.is_none() && socks5.is_none() && http_connect.is_none() {
-        mixed = Some(SocketAddr::new(bind_ip, 7890));
-        warnings.push("no inbound port specified; defaulting mixed-port to 7890".to_owned());
-    }
-
     let mode = match yaml.mode.as_deref() {
         Some(raw) => match RouteMode::parse(raw) {
             Some(mode) => mode,
@@ -720,18 +729,20 @@ fn parse_mihomo_yaml(content: &str) -> io::Result<AppConfig> {
 
     let mut proxies = Vec::new();
     for (idx, item) in yaml.proxies.into_iter().enumerate() {
+        let label = item_label("proxy", idx, &item);
         match serde_yaml::from_value::<ProxyConfig>(item) {
             Ok(p) => proxies.push(p),
-            Err(_) if strict => return Err(strict_policy_error(format!("malformed proxy #{}", idx + 1))),
-            Err(err) => warnings.push(format!("skipped malformed proxy #{}: {err}", idx + 1)),
+            Err(_) if strict => return Err(strict_policy_error(format!("malformed {label}"))),
+            Err(_) => warnings.push(format!("skipped malformed {label}")),
         }
     }
     let mut proxy_groups = Vec::new();
     for (idx, item) in yaml.proxy_groups.into_iter().enumerate() {
+        let label = item_label("proxy-group", idx, &item);
         match serde_yaml::from_value::<ProxyGroupConfig>(item) {
             Ok(g) => proxy_groups.push(g),
-            Err(_) if strict => return Err(strict_policy_error(format!("malformed proxy-group #{}", idx + 1))),
-            Err(err) => warnings.push(format!("skipped malformed proxy-group #{}: {err}", idx + 1)),
+            Err(_) if strict => return Err(strict_policy_error(format!("malformed {label}"))),
+            Err(_) => warnings.push(format!("skipped malformed {label}")),
         }
     }
     let mut proxy_providers = BTreeMap::new();
@@ -792,10 +803,13 @@ impl AppConfig {
     pub(crate) fn validate_policy_outbounds(
         &self,
         proxy_sets: &HashMap<String, Vec<ProxyConfig>>,
-    ) -> io::Result<()> {
-        if !self.strict_routing {
-            return Ok(());
-        }
+    ) -> io::Result<Vec<String>> {
+        let mut warnings = Vec::new();
+        let mut missing = |message: String| -> io::Result<()> {
+            if self.strict_routing { return Err(strict_policy_error(message)); }
+            warnings.push(message);
+            Ok(())
+        };
         let mut names = HashSet::from(["DIRECT", "REJECT", "PASS"]);
         for name in self.proxies.iter().chain(proxy_sets.values().flatten()).map(|p| p.name.as_str())
             .chain(self.proxy_groups.iter().map(|g| g.name.as_str()))
@@ -804,32 +818,34 @@ impl AppConfig {
                 || ["DIRECT", "REJECT", "PASS"].iter().any(|builtin| name.eq_ignore_ascii_case(builtin))
                 || !names.insert(name)
             {
-                return Err(strict_policy_error(format!("invalid, reserved, or duplicate outbound name `{name}`")));
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("invalid, reserved, or duplicate outbound name `{name}`")));
             }
         }
         let known = |name: &str| names.contains(name) || name.eq_ignore_ascii_case("DIRECT") || name.eq_ignore_ascii_case("REJECT");
         for proxy in self.proxies.iter().chain(proxy_sets.values().flatten()) {
-            if proxy.server.trim().is_empty() || proxy.port == 0 {
+            if self.strict_routing && (proxy.server.trim().is_empty() || proxy.port == 0) {
                 return Err(strict_policy_error(format!("proxy `{}` requires a server and nonzero port", proxy.name)));
             }
             if let Some(name) = &proxy.dialer_proxy && !known(name) {
-                return Err(strict_policy_error(format!("proxy `{}` references unknown dialer-proxy `{name}`", proxy.name)));
+                missing(format!("proxy `{}` references unknown dialer-proxy `{name}`", proxy.name))?;
             }
+            if !self.strict_routing { continue; }
             crate::outbound::validate_dialer_proxy(proxy)
                 .map_err(|err| strict_policy_error(format!("proxy `{}`: {err}", proxy.name)))?;
         }
         for group in &self.proxy_groups {
+            for name in group.proxies.iter().filter(|name| !known(name)) {
+                missing(format!("proxy-group `{}` references unknown outbound `{name}`", group.name))?;
+            }
+            if !self.strict_routing { continue; }
             if !matches!(group.group_type.trim().to_ascii_lowercase().as_str(), "select" | "url-test" | "fallback" | "load-balance") {
                 return Err(strict_policy_error(format!("unsupported proxy-group type `{}` for `{}`", group.group_type, group.name)));
             }
             if let Some(key) = group.extra.keys().min() {
                 return Err(strict_policy_error(format!("unsupported proxy-group field `{key}` for `{}`", group.name)));
             }
-            if let Some(name) = group.proxies.iter().find(|name| !known(name)) {
-                return Err(strict_policy_error(format!("proxy-group `{}` references unknown outbound `{name}`", group.name)));
-            }
         }
-        Ok(())
+        Ok(warnings)
     }
 }
 
@@ -868,6 +884,12 @@ fn json_u16(obj: &serde_json::Value, key: &str) -> io::Result<Option<u16>> {
 fn parse_singbox_json(content: &str) -> io::Result<AppConfig> {
     let root: serde_json::Value = serde_json::from_str(content)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("sing-box JSON parse error: {e}")))?;
+    if root.as_object().is_some_and(|map| map.is_empty()) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "empty configuration: no inbound configured"));
+    }
+    if !root.is_object() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "JSON root must be an object"));
+    }
     let mut warnings = Vec::new();
     let mut mixed = None;
     let mut socks5 = None;
@@ -897,10 +919,6 @@ fn parse_singbox_json(content: &str) -> io::Result<AppConfig> {
             }
         }
     }
-    if mixed.is_none() && socks5.is_none() && http_connect.is_none() {
-        mixed = Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 7890));
-    }
-
     let mut proxies = Vec::new();
     let mut proxy_groups = Vec::new();
     if let Some(outbounds) = root.get("outbounds").and_then(|v| v.as_array()) {

@@ -113,26 +113,19 @@ impl Router {
         let mut summaries: Vec<RuleSummary> = Vec::new();
         let mut warnings = Vec::new();
 
-        let outbounds_snapshot = if strict_routing {
-            if let Some(warning) = outbounds.warnings.first() {
-                return Err(strict_policy_error(warning));
-            }
-            Some(outbounds.snapshot_proxies())
-        } else {
-            None
-        };
-        let validate_target = |name: &str| {
-            if let Some(snapshot) = &outbounds_snapshot
-                && !name.eq_ignore_ascii_case("DIRECT")
-                && !name.eq_ignore_ascii_case("REJECT")
-                && snapshot["proxies"].get(name).is_none()
-            {
-                return Err(strict_policy_error(format!("unknown outbound `{name}`")));
+        if strict_routing && let Some(warning) = outbounds.warnings.first() {
+            return Err(strict_policy_error(warning));
+        }
+        let validate_target = |name: &str, origin: &str, warnings: &mut Vec<String>| {
+            if !outbounds.has_target(name) {
+                let message = format!("{origin}: unknown outbound `{name}`");
+                if strict_routing { return Err(strict_policy_error(message)); }
+                warnings.push(message);
             }
             Ok(())
         };
-        validate_target(&default_target)?;
-        validate_target(&global_target)?;
+        validate_target(&default_target, "default", &mut warnings)?;
+        validate_target(&global_target, "global", &mut warnings)?;
         let mut records = Vec::new();
         let mut indices = Vec::new();
         for (index, raw) in raw_rules.into_iter().enumerate() {
@@ -164,12 +157,12 @@ impl Router {
                 Some(warnings.get(before).cloned().unwrap_or_else(||format!("{kind}: no usable matches")))
             }else{None};
             indices.resize(stages.len(),index+1);
-            if strict_routing {
-                if let Some(warning) = warnings.first() {
-                    return Err(strict_policy_error(format!("rule #{}: {warning}", index + 1)));
-                }
-                for summary in &summaries[first_summary..] {
-                    validate_target(&summary.proxy)?;
+            if strict_routing && let Some(warning) = warnings.first() {
+                return Err(strict_policy_error(format!("rule #{}: {warning}", index + 1)));
+            }
+            for summary in &summaries[first_summary..] {
+                if !outbounds.has_target(&summary.proxy) {
+                    validate_target(&summary.proxy, &format!("rule #{}", index + 1), &mut warnings)?;
                 }
             }
             let summary=summaries.pop().unwrap_or(RuleSummary{rule_type:kind,payload:String::new(),proxy:String::new()});

@@ -418,7 +418,7 @@ fn build_reload_router(
     blocked_local_ports: Vec<u16>,
     current: Arc<Router>,
 ) -> io::Result<(Arc<Router>, String, Vec<String>)> {
-    cfg.validate_policy_outbounds(&providers.proxy_sets)?;
+    let policy_warnings = cfg.validate_policy_outbounds(&providers.proxy_sets)?;
     let dns = Arc::new(current.outbounds().dns().reconfigure(&cfg.dns, &providers.rule_sets, base_dir)?);
     let geoip = Arc::new(GeoIpDb::load(cfg.mmdb_path.as_deref(), base_dir));
     let global_target = if cfg
@@ -451,6 +451,7 @@ fn build_reload_router(
         cfg.strict_routing, sites,
     )?);
     let mut warnings = cfg.warnings;
+    warnings.extend(policy_warnings);
     warnings.extend(dns.warnings.clone());
     warnings.extend(providers.warnings);
     warnings.extend(outbounds.warnings.clone());

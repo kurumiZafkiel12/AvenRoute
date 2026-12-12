@@ -15,18 +15,21 @@ const PROVIDER_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_PROVIDER_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Default)]
-pub(crate) struct BlockingWork(Option<Arc<OwnedSemaphorePermit>>);
+pub(crate) struct BlockingWork {
+    permit: Option<Arc<OwnedSemaphorePermit>>,
+    check_only: bool,
+}
 
 impl BlockingWork {
     pub(crate) fn for_reload(permit: OwnedSemaphorePermit) -> Self {
-        Self(Some(Arc::new(permit)))
+        Self { permit: Some(Arc::new(permit)), check_only: false }
     }
 
     pub(crate) async fn run<T: Send + 'static>(
         &self,
         work: impl FnOnce() -> io::Result<T> + Send + 'static,
     ) -> io::Result<T> {
-        let permit = self.0.clone();
+        let permit = self.permit.clone();
         tokio::task::spawn_blocking(move || {
             // Timing out the request cannot cancel synchronous work already running.
             let _permit = permit;
@@ -116,8 +119,9 @@ pub async fn load_all_providers(
     rule_providers: &BTreeMap<String, RuleProviderConfig>,
     base_dir: Option<&Path>,
     strict: bool,
+    check_only: bool,
 ) -> io::Result<LoadedProviders> {
-    load_all_with_work(proxy_providers, rule_providers, base_dir, strict, &BlockingWork::default()).await
+    load_all_with_work(proxy_providers, rule_providers, base_dir, strict, &BlockingWork { check_only, permit: None }).await
 }
 
 pub(crate) async fn load_all_with_work(
@@ -154,7 +158,10 @@ pub(crate) async fn load_all_with_work(
             parse_proxy_provider(text(bytes)?,filter.as_deref(),strict)
         }).await;
         match result {
-            Ok(proxies)=>{proxy_sets.insert(name.clone(),proxies);}
+            Ok((proxies, skipped))=>{
+                warnings.extend(skipped.into_iter().map(|label|format!("proxy-provider `{name}`: skipped malformed {label}")));
+                proxy_sets.insert(name.clone(),proxies);
+            }
             Err(err)=>warnings.push(format!("proxy-provider `{name}` load or parse error: {err}")),
         }
         if strict && let Some(warning)=warnings.first(){return Err(strict_policy_error(warning))}
@@ -203,11 +210,12 @@ async fn fetch_provider_content<T:Send+'static>(
         }
     }else if kind.eq_ignore_ascii_case("file"){None}
     else{return Err(io::Error::new(io::ErrorKind::InvalidInput,"unsupported provider type"))};
+    let check_only = work.check_only;
     work.run(move||{
         if let Some(download)=remote{
             match download.and_then(|bytes|Ok((parse(&bytes)?,bytes))){
                 Ok((value,bytes))=>{
-                    if let Some(path)=cache && let Err(e)=write_provider_cache(&path,&bytes){eprintln!("[warn] provider cache: {e}")}
+                    if !check_only && let Some(path)=cache && let Err(e)=write_provider_cache(&path,&bytes){eprintln!("[warn] provider cache: {e}")}
                     return Ok(value)
                 }
                 Err(e)=>{
@@ -243,7 +251,7 @@ fn resolve_path(raw: &str, base_dir: Option<&Path>) -> PathBuf {
     }
 }
 
-fn parse_proxy_provider(content: &str, filter: Option<&str>, strict: bool) -> io::Result<Vec<ProxyConfig>> {
+fn parse_proxy_provider(content: &str, filter: Option<&str>, strict: bool) -> io::Result<(Vec<ProxyConfig>, Vec<String>)> {
     let content = content.strip_prefix('\u{feff}').unwrap_or(content);
     let doc: serde_yaml::Value = serde_yaml::from_str(content).map_err(|e| {
         io::Error::new(
@@ -265,17 +273,19 @@ fn parse_proxy_provider(content: &str, filter: Option<&str>, strict: bool) -> io
     };
 
     let mut proxies = Vec::with_capacity(raw_items.len());
+    let mut skipped = Vec::new();
     for (index, item) in raw_items.into_iter().enumerate() {
+        let label = crate::config::item_label("proxy", index, &item);
         match serde_yaml::from_value::<ProxyConfig>(item) {
             Ok(p) => proxies.push(p),
-            Err(_) if strict => return Err(io::Error::new(io::ErrorKind::InvalidData, format!("malformed proxy #{}", index + 1))),
-            Err(_) => {}
+            Err(_) if strict => return Err(io::Error::new(io::ErrorKind::InvalidData, format!("malformed {label}"))),
+            Err(_) => skipped.push(label),
         }
     }
     if proxies.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "expected YAML with `proxies:` or list of proxy objects",
+            format!("expected YAML with `proxies:` or list of proxy objects; skipped {}", skipped.join(", ")),
         ));
     }
 
@@ -293,7 +303,7 @@ fn parse_proxy_provider(content: &str, filter: Option<&str>, strict: bool) -> io
         }
     }
 
-    Ok(proxies)
+    Ok((proxies, skipped))
 }
 
 fn parse_strict_rule_provider(content: &str, behavior: &str, format: Option<&str>) -> io::Result<Vec<RawRule>> {
