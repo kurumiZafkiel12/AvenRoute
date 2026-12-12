@@ -83,4 +83,7 @@ jobs:
           $dir = Join-Path $env:RUNNER_TEMP 'published-assets'
           gh release download $env:TAG -D $dir
           if ($LASTEXITCODE) { throw 'Download failed' }
-          ./scripts/verify-windows-assets.ps1 -Directory $dir
+          $pre = gh release view $env:TAG --json isPrerelease --jq .isPrerelease
+          if ($LASTEXITCODE) { throw 'Cannot determine release type' }
+          $testTag = if ($pre -ceq 'true') { $env:TAG } else { '' }
+          ./scripts/verify-windows-assets.ps1 -Directory $dir -PrereleaseTag $testTag
