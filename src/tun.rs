@@ -370,6 +370,88 @@ fn windows_route_prefixes(cfg: &TunConfig) -> io::Result<std::collections::BTree
 }
 
 #[cfg(windows)]
+fn check_range(prefix: ipnet::IpNet, other: ipnet::IpNet, source: &str) -> io::Result<()> {
+    if prefix.contains(&other.network()) || other.contains(&prefix.network()) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput,
+            format!("TUN 网段 {prefix} 与 {source} ({other}) 重叠")));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+pub(crate) async fn validate_capture<'a>(
+    cfg: &'a crate::config::AppConfig,
+    providers: impl Iterator<Item = &'a crate::config::ProxyConfig>,
+) -> io::Result<()> {
+    let routes = windows_route_prefixes(&cfg.tun)?;
+    if routes.is_empty() { return Ok(()); }
+    let mut ranges = vec![
+        ("TUN IPv4", "198.18.0.0/15".parse::<ipnet::IpNet>().unwrap()),
+        ("TUN IPv6", "fd00:a7e0:726f::/64".parse().unwrap()),
+    ];
+    for (source, socket) in [("控制接口", cfg.external_controller), ("Mixed", cfg.mixed),
+        ("SOCKS", cfg.socks5), ("HTTP", cfg.http_connect)] {
+        if let Some(addr) = socket {
+            ranges.push((source, addr.ip().into()));
+        }
+    }
+    for rule in &cfg.rules {
+        use crate::config::RawRule;
+        let value = match rule {
+            RawRule::Structured { kind, value, target, .. }
+                if kind.to_ascii_lowercase().contains("cidr") && target.eq_ignore_ascii_case("DIRECT") => Some(value.as_str()),
+            RawRule::Mihomo(raw) => {
+                let mut fields = raw.split(',').map(str::trim);
+                let kind = fields.next().unwrap_or_default();
+                let value = fields.next();
+                if kind.to_ascii_uppercase().starts_with("IP-CIDR") &&
+                    fields.next().is_some_and(|v| v.eq_ignore_ascii_case("DIRECT")) { value } else { None }
+            }
+            _ => None,
+        };
+        if let Some(net) = value.and_then(|v| v.parse().ok()) {
+            ranges.push(("DIRECT", net));
+        }
+    }
+    for &route in &routes {
+        for &(name, other) in &ranges { check_range(route, other, name)?; }
+        for &other in routes.range(..route) { check_range(route, other, "其他捕获网段")?; }
+    }
+    let mut hosts = std::collections::BTreeSet::new();
+    for proxy in cfg.proxies.iter().chain(providers) {
+        hosts.insert(("代理服务器", proxy.server.clone()));
+    }
+    let dns = &cfg.dns;
+    for server in dns.nameserver.iter().chain(&dns.default_nameserver)
+        .chain(&dns.proxy_server_nameserver).chain(&dns.fallback)
+        .chain(dns.nameserver_policy.values().flat_map(|v| v.as_slice())).chain(&dns.listen) {
+        if server == "system" { continue; }
+        let host = if let Ok(socket) = server.parse::<std::net::SocketAddr>() {
+            socket.ip().to_string()
+        } else if let Ok(url) = reqwest::Url::parse(server) {
+            url.host_str().unwrap_or(server).trim_matches(['[', ']']).to_string()
+        } else { server.clone() };
+        hosts.insert(("DNS", host));
+    }
+    use futures_util::{stream, StreamExt};
+    let mut checks = stream::iter(hosts).map(|(source, host)| async move {
+        let result = tokio::time::timeout(std::time::Duration::from_secs(2),
+            tokio::net::lookup_host((host.as_str(), 0))).await;
+        match result {
+            Ok(Ok(addresses)) => (source, host.clone(), addresses.collect::<Vec<_>>()),
+            _ => (source, host.clone(), vec![]),
+        }
+    }).buffer_unordered(12);
+    while let Some((source, host, addresses)) = checks.next().await {
+        if addresses.is_empty() { eprintln!("[warn] 无法解析 {source} {host}，无法确认网段重叠"); }
+        for address in addresses {
+            for &route in &routes { check_range(route, address.ip().into(), source)?; }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
 struct WindowsRoutes {
     index: u32,
     installed: Vec<ipnet::IpNet>,
@@ -428,6 +510,19 @@ mod windows_route_tests {
         );
         cfg.auto_route = false;
         assert!(windows_route_prefixes(&cfg).unwrap().is_empty());
+    }
+
+    #[test]
+    fn capture_conflicts_name_the_source() {
+        for (prefix, other, source) in [
+            ("203.0.113.0/24", "203.0.113.4/32", "代理服务器"),
+            ("223.5.5.0/24", "223.5.5.5/32", "DNS"),
+            ("198.18.0.0/15", "198.18.0.0/15", "TUN IPv4"),
+            ("10.1.0.0/16", "10.0.0.0/8", "DIRECT"),
+        ] {
+            let err = check_range(prefix.parse().unwrap(), other.parse().unwrap(), source).unwrap_err();
+            assert!(err.to_string().contains(source) && err.to_string().contains(prefix));
+        }
     }
 
     #[test]

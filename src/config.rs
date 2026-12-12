@@ -132,6 +132,8 @@ pub struct DnsConfig {
     pub fake_ip_filter: Vec<String>,
     #[serde(default, rename = "default-nameserver", alias = "default_nameserver", deserialize_with = "deserialize_null_default")]
     pub default_nameserver: Vec<String>,
+    #[serde(default, rename = "proxy-server-nameserver", deserialize_with = "deserialize_null_default")]
+    pub proxy_server_nameserver: Vec<String>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub nameserver: Vec<String>,
     #[serde(default, deserialize_with = "deserialize_null_default")]

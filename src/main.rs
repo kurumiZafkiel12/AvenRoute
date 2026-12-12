@@ -161,6 +161,16 @@ async fn main() -> Result<(), Box<dyn Error>> {
         cfg.default_target.clone()
     };
 
+    #[cfg(windows)]
+    let tun_enabled = match env::var("AVENROUTE_TUN_ENABLE").as_deref() {
+        Ok("1") => true,
+        Ok("0") => false,
+        _ => cfg.tun.enable,
+    };
+    #[cfg(windows)]
+    if tun_enabled {
+        tun::validate_capture(&cfg, providers.proxy_sets.values().flatten()).await?;
+    }
     let outbounds = Arc::new(OutboundManager::new(
         cfg.proxies,
         &providers.proxy_sets,
@@ -199,17 +209,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
     // Get a usable Wintun session before announcing listener readiness.
     #[cfg(windows)]
-    let prepared_tun = {
-        let override_enabled = std::env::var("AVENROUTE_TUN_ENABLE").ok();
-        let enabled = match override_enabled.as_deref() {
-            Some("1") => true,
-            Some("0") => false,
-            _ => cfg.tun.enable,
-        };
-        enabled
-            .then(|| tun::WindowsTun::open(&cfg.tun))
-            .transpose()?
-    };
+    let prepared_tun = tun_enabled.then(|| tun::WindowsTun::open(&cfg.tun)).transpose()?;
 
     println!("AvenRoute {}", env!("CARGO_PKG_VERSION"));
     if let Some(l) = &socks_listener {
