@@ -49,6 +49,7 @@ jobs:
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
       - run: cargo build --locked --release
+      - run: python tests/config_check.py target/release/AvenRoute.exe
       - run: python tests/smoke.py target/release/AvenRoute.exe
       - run: python tests/windows_tun_startup.py target/release/AvenRoute.exe
       - name: Package verified executable

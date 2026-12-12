@@ -51,3 +51,8 @@ with tempfile.TemporaryDirectory() as d, socket.socket() as busy:
     check("forward reference",base+"proxy-groups: [{name: A, type: select, proxies: [edge]},"+group+"]",True)
     check("TOML",'socks5 = "127.0.0.1:1080"\nhttp_connect = "127.0.0.1:8080"\ndefault_action = "direct"\n',True,suffix=".toml")
     check("JSON",'{"inbounds":[{"type":"mixed","listen_port":0}]}',True,suffix=".json")
+
+    if sys.platform == "win32":
+        capture = base+"tun: {enable: true, auto-route: true, route-address: [203.0.113.0/24]}\n"
+        check("TUN unresolved",capture+"proxies: ["+node.replace("127.0.0.1","not::an:ip")+"]",False,"无法解析")
+        check("TUN GEOIP",capture+"rules: ['GEOIP,CN,DIRECT']",True,"无法静态校验")

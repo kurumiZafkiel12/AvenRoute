@@ -465,7 +465,10 @@ pub(crate) async fn validate_capture<'a>(
         }
     }).buffer_unordered(12);
     while let Some((source, host, addresses)) = checks.next().await {
-        if addresses.is_empty() { eprintln!("[warn] 无法解析 {source} {host}，无法确认网段重叠"); }
+        if addresses.is_empty() {
+            return Err(io::Error::new(io::ErrorKind::AddrNotAvailable,
+                format!("TUN 启动已阻止：无法解析 {source} {host}，无法排除网段冲突。请检查 DNS 或使用 IP 地址。")));
+        }
         for address in addresses {
             for &route in &routes { check_range(route, address.ip().into(), source)?; }
         }

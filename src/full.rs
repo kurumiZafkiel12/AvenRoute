@@ -142,6 +142,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
     };
 
     #[cfg(windows)]
+    let mut capture_warnings = Vec::<String>::new();
+    #[cfg(windows)]
     if tun_enabled {
         tun::validate_capture(&cfg, providers.proxy_sets.values().flatten()).await?;
         if !cfg.tun.route_addresses.is_empty() {
@@ -153,7 +155,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
                     matches!(it.next().unwrap_or_default().to_ascii_uppercase().as_str(),"GEOIP"|"GEOSITE") && it.nth(1).is_some_and(|t|t.eq_ignore_ascii_case("DIRECT"))}
             }){
                 let note = if check_only { "未打开网卡" } else { "已启用出站绑定" };
-                eprintln!("[warn] 无法静态校验 GEOIP/GEOSITE→DIRECT 与捕获网段的冲突（{note}）");
+                let message = format!("无法静态校验 GEOIP/GEOSITE→DIRECT 与捕获网段的冲突（{note}）");
+                eprintln!("[warn] {message}");
+                capture_warnings.push(message);
             }
         }
     }
@@ -232,6 +236,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
     let mut all_warnings = cfg.warnings;
     all_warnings.extend(policy_warnings);
+    #[cfg(windows)]
+    all_warnings.extend(capture_warnings);
     all_warnings.extend(dns.warnings.clone());
     all_warnings.extend(providers.warnings);
     all_warnings.extend(outbounds.warnings.clone());
