@@ -385,9 +385,11 @@ where
     let val: Option<serde_yaml::Value> = Option::deserialize(deserializer)?;
     match val {
         None | Some(serde_yaml::Value::Null) => Ok(None),
-        Some(serde_yaml::Value::Number(n)) => Ok(n.as_u64().and_then(|v| u16::try_from(v).ok())),
-        Some(serde_yaml::Value::String(s)) => Ok(s.trim().parse::<u16>().ok()),
-        _ => Ok(None),
+        Some(value) => match value {
+            serde_yaml::Value::Number(n) => n.as_u64().and_then(|v| u16::try_from(v).ok()),
+            serde_yaml::Value::String(s) => s.trim().parse::<u16>().ok(),
+            _ => None,
+        }.map(Some).ok_or_else(|| serde::de::Error::custom("expected an integer from 0 to 65535")),
     }
 }
 
@@ -635,6 +637,15 @@ fn parse_mihomo_yaml(content: &str) -> io::Result<AppConfig> {
     if yaml.site_path.is_some() { yaml.dns.geosite_path = yaml.site_path.take(); }
     let strict = yaml.strict_routing;
     let mut warnings = Vec::new();
+    if yaml.log_level.is_some() {
+        warnings.push("log-level is ignored; log filtering is not implemented".to_owned());
+    }
+    if yaml.tun.stack.is_some() {
+        warnings.push("tun.stack is ignored; AvenRoute uses its built-in stack".to_owned());
+    }
+    if yaml.max_connections.is_some_and(|n| !(1..=tokio::sync::Semaphore::MAX_PERMITS).contains(&n)) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "max-connections outside supported range"));
+    }
     for key in yaml.dns.extra.keys(){
         if strict {return Err(strict_policy_error(format!("unsupported dns field: {key}")))}
         warnings.push(format!("ignored unsupported dns field: {key}"));
@@ -756,7 +767,7 @@ fn parse_mihomo_yaml(content: &str) -> io::Result<AppConfig> {
         allow_lan: yaml.allow_lan,
         mode,
         log_level: yaml.log_level.unwrap_or_else(|| "info".to_owned()),
-        max_connections: yaml.max_connections.unwrap_or(1024).max(16),
+        max_connections: yaml.max_connections.unwrap_or(1024),
         external_controller,
         secret: yaml.secret.filter(|s| !s.is_empty()),
         authentication,
@@ -846,6 +857,13 @@ fn resolve_bind_ip(allow_lan: bool, bind_address: Option<&str>) -> io::Result<Ip
     }
 }
 
+fn json_u16(obj: &serde_json::Value, key: &str) -> io::Result<Option<u16>> {
+    obj.get(key).map(|v| {
+        v.as_u64().and_then(|n| u16::try_from(n).ok()).ok_or_else(||
+            io::Error::new(io::ErrorKind::InvalidInput, format!("{key} must be an integer from 0 to 65535")))
+    }).transpose()
+}
+
 /// Compile a sing-box JSON configuration into AvenRoute's unified internal IR (`AppConfig`).
 fn parse_singbox_json(content: &str) -> io::Result<AppConfig> {
     let root: serde_json::Value = serde_json::from_str(content)
@@ -861,8 +879,8 @@ fn parse_singbox_json(content: &str) -> io::Result<AppConfig> {
         for inb in inbounds {
             let kind = inb.get("type").and_then(|v| v.as_str()).unwrap_or("");
             let listen = inb.get("listen").and_then(|v| v.as_str()).unwrap_or("127.0.0.1");
-            let port = inb.get("listen_port").and_then(|v| v.as_u64()).unwrap_or(0) as u16;
-            let ip: IpAddr = listen.parse().unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
+            let port = json_u16(inb, "listen_port")?.unwrap_or(0);
+            let ip: IpAddr = listen.parse().map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid inbound listen IP"))?;
             if !ip.is_loopback() {
                 allow_lan = true;
             }
@@ -982,7 +1000,7 @@ fn parse_singbox_json(content: &str) -> io::Result<AppConfig> {
                         name: tag,
                         proxy_type: if kind == "shadowsocks" { "ss" } else { kind }.to_owned(),
                         server: ob.get("server").and_then(|v| v.as_str()).unwrap_or("").to_owned(),
-                        port: ob.get("server_port").and_then(|v| v.as_u64()).unwrap_or(0) as u16,
+                        port: json_u16(ob, "server_port")?.unwrap_or(0),
                         cipher: ob
                             .get("method")
                             .or_else(|| ob.get("security"))
@@ -1043,7 +1061,7 @@ fn parse_singbox_json(content: &str) -> io::Result<AppConfig> {
                         private_key: ob.get("private_key").and_then(|v| v.as_str()).map(str::to_owned),
                         public_key: ob.get("peer_public_key").and_then(|v| v.as_str()).map(str::to_owned),
                         pre_shared_key: ob.get("pre_shared_key").and_then(|v| v.as_str()).map(str::to_owned),
-                        mtu: ob.get("mtu").and_then(|v| v.as_u64()).map(|v| v as u16),
+                        mtu: json_u16(ob, "mtu")?,
                         reserved: None,
                         dialer_proxy: ob.get("detour").and_then(|v| v.as_str()).map(str::to_owned),
                         ports: None,
@@ -1213,5 +1231,19 @@ action = "reject"
         assert_eq!(cfg.socks5, Some("127.0.0.1:1080".parse().unwrap()));
         assert_eq!(cfg.http_connect, Some("127.0.0.1:8080".parse().unwrap()));
         assert_eq!(cfg.rules.len(), 1);
+    }
+}
+
+#[test]
+fn reject_invalid_ports_and_report_ignored_settings() {
+    for value in ["99999", "-1", "'65536'", "1.5", "true", "[]", "'bad'"] {
+        assert!(parse_mihomo_yaml(&format!("mixed-port: {value}")).is_err());
+    }
+    assert!(parse_singbox_json(r#"{"inbounds":[{"type":"mixed","listen_port":99999}]}"#).is_err());
+    let cfg = parse_mihomo_yaml("mixed-port: '65535'\nmax-connections: 3\nlog-level: debug\ntun: {stack: system}").unwrap();
+    assert_eq!(cfg.mixed.unwrap().port(), 65535);
+    assert_eq!(cfg.max_connections, 3);
+    for field in ["tun.stack", "log-level"] {
+        assert!(cfg.warnings.iter().any(|w| w.contains(field)));
     }
 }
