@@ -1,4 +1,12 @@
+<div align="center">
+<img src="assets/icon.svg" width="96" alt="AvenRoute icon">
+
 # AvenRoute
+
+**纯 Rust 代理内核 · Mihomo YAML 导入 · 多协议出站 · Fake-IP DNS**
+
+[![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-blue.svg)](LICENSE) ![Rust](https://img.shields.io/badge/Rust-DEA584) [![Release](https://img.shields.io/github/v/release/kurumiZafkiel12/AvenRoute)](https://github.com/kurumiZafkiel12/AvenRoute/releases)
+</div>
 
 A Rust-native proxy core supporting **Mihomo (Clash Meta) YAML import**, multi-protocol outbounds, high-performance routing, built-in DNS/Fake-IP, providers, and Clash External Controller REST API.
 
