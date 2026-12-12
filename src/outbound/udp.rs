@@ -134,7 +134,7 @@ pub fn seal_ss_udp_packet(
 
     let hk = Hkdf::<Sha1>::new(Some(&salt), &master);
     let mut subkey = vec![0u8; key_len];
-    hk.expand(b"ss-subkey", &mut subkey).unwrap();
+    hk.expand(b"ss-subkey", &mut subkey).map_err(|_|io::Error::other("invalid SS UDP subkey length"))?;
 
     let mut plain = Vec::with_capacity(64 + payload.len());
     encode_socks_addr(&mut plain, target)?;
@@ -143,14 +143,14 @@ pub fn seal_ss_udp_packet(
     let nonce = [0u8; 12];
     match cipher {
         SsCipher::Aes128Gcm | SsCipher::Blake3Aes128Gcm => Aes128Gcm::new_from_slice(&subkey)
-            .unwrap()
+            .map_err(|_|io::Error::other("invalid SS UDP key length"))?
             .encrypt_in_place((&nonce).into(), b"", &mut plain),
         SsCipher::Aes256Gcm | SsCipher::Blake3Aes256Gcm => Aes256Gcm::new_from_slice(&subkey)
-            .unwrap()
+            .map_err(|_|io::Error::other("invalid SS UDP key length"))?
             .encrypt_in_place((&nonce).into(), b"", &mut plain),
         SsCipher::ChaCha20Poly1305 | SsCipher::Blake3ChaCha20Poly1305 => {
             ChaCha20Poly1305::new_from_slice(&subkey)
-                .unwrap()
+                .map_err(|_|io::Error::other("invalid SS UDP key length"))?
                 .encrypt_in_place((&nonce).into(), b"", &mut plain)
         }
     }
@@ -174,20 +174,20 @@ pub fn open_ss_udp_packet(cipher: SsCipher, password: &str, packet: &[u8]) -> io
     let salt = &packet[..key_len];
     let hk = Hkdf::<Sha1>::new(Some(salt), &master);
     let mut subkey = vec![0u8; key_len];
-    hk.expand(b"ss-subkey", &mut subkey).unwrap();
+    hk.expand(b"ss-subkey", &mut subkey).map_err(|_|io::Error::other("invalid SS UDP subkey length"))?;
 
     let mut plain = packet[key_len..].to_vec();
     let nonce = [0u8; 12];
     match cipher {
         SsCipher::Aes128Gcm | SsCipher::Blake3Aes128Gcm => Aes128Gcm::new_from_slice(&subkey)
-            .unwrap()
+            .map_err(|_|io::Error::other("invalid SS UDP key length"))?
             .decrypt_in_place((&nonce).into(), b"", &mut plain),
         SsCipher::Aes256Gcm | SsCipher::Blake3Aes256Gcm => Aes256Gcm::new_from_slice(&subkey)
-            .unwrap()
+            .map_err(|_|io::Error::other("invalid SS UDP key length"))?
             .decrypt_in_place((&nonce).into(), b"", &mut plain),
         SsCipher::ChaCha20Poly1305 | SsCipher::Blake3ChaCha20Poly1305 => {
             ChaCha20Poly1305::new_from_slice(&subkey)
-                .unwrap()
+                .map_err(|_|io::Error::other("invalid SS UDP key length"))?
                 .decrypt_in_place((&nonce).into(), b"", &mut plain)
         }
     }
@@ -587,7 +587,7 @@ async fn read_xudp_reply(stream: &mut (impl AsyncRead + Unpin)) -> io::Result<Ve
             ));
         }
         stream.read_exact(&mut metadata[..len]).await?;
-        let [id_hi, id_lo, status, options] = metadata[..4].try_into().unwrap();
+        let [id_hi, id_lo, status, options] = *metadata.first_chunk::<4>().ok_or_else(||io::Error::from(io::ErrorKind::UnexpectedEof))?;
         if [id_hi, id_lo] != [0, 0] || options & !0x03 != 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,

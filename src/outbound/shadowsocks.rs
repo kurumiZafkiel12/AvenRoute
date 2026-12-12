@@ -316,7 +316,7 @@ impl AsyncRead for SsAeadStream {
                         }
                     }
                     let mut len_vec = buf.to_vec();
-                    let dec_key = this.dec_key.as_ref().unwrap();
+                    let dec_key = this.dec_key.as_ref().ok_or_else(||io::Error::new(io::ErrorKind::InvalidData, "missing SS response key"))?;
                     dec_key.decrypt_in_place(&this.dec_nonce, &mut len_vec)?;
                     increment_nonce(&mut this.dec_nonce);
                     let payload_len =
@@ -345,7 +345,7 @@ impl AsyncRead for SsAeadStream {
                         }
                     }
                     let mut payload = std::mem::take(buf);
-                    let dec_key = this.dec_key.as_ref().unwrap();
+                    let dec_key = this.dec_key.as_ref().ok_or_else(||io::Error::new(io::ErrorKind::InvalidData, "missing SS response key"))?;
                     dec_key.decrypt_in_place(&this.dec_nonce, &mut payload)?;
                     increment_nonce(&mut this.dec_nonce);
                     this.read_state = ReadState::Yielding {
@@ -619,7 +619,7 @@ impl AsyncRead for Ss2022Stream {
                         }
                     }
                     let mut dec = std::mem::take(buf);
-                    let dk = this.dec_key.as_ref().unwrap();
+                    let dk = this.dec_key.as_ref().ok_or_else(||io::Error::new(io::ErrorKind::InvalidData, "missing SS response key"))?;
                     dk.decrypt_in_place(&this.dec_nonce, &mut dec)?;
                     increment_nonce(&mut this.dec_nonce);
                     let init_len = u16::from_be_bytes([dec[dec.len() - 2], dec[dec.len() - 1]]) as usize;
@@ -651,7 +651,7 @@ impl AsyncRead for Ss2022Stream {
                         }
                     }
                     let mut len_vec = buf.to_vec();
-                    let dk = this.dec_key.as_ref().unwrap();
+                    let dk = this.dec_key.as_ref().ok_or_else(||io::Error::new(io::ErrorKind::InvalidData, "missing SS response key"))?;
                     dk.decrypt_in_place(&this.dec_nonce, &mut len_vec)?;
                     increment_nonce(&mut this.dec_nonce);
                     let payload_len = u16::from_be_bytes([len_vec[0], len_vec[1]]) as usize;
@@ -679,7 +679,7 @@ impl AsyncRead for Ss2022Stream {
                         }
                     }
                     let mut payload = std::mem::take(buf);
-                    let dk = this.dec_key.as_ref().unwrap();
+                    let dk = this.dec_key.as_ref().ok_or_else(||io::Error::new(io::ErrorKind::InvalidData, "missing SS response key"))?;
                     dk.decrypt_in_place(&this.dec_nonce, &mut payload)?;
                     increment_nonce(&mut this.dec_nonce);
                     this.read_state = Ss2022ReadState::Yielding {

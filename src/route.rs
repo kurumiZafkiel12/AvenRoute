@@ -152,7 +152,7 @@ impl Router {
                 });
                 match result {
                     Ok((p,name,expr))=>{
-                        summaries.push(RuleSummary{rule_type:kind.clone(),payload:expr.split_once(',').unwrap().1.to_owned(),proxy:name.clone()});
+                        summaries.push(RuleSummary{rule_type:kind.clone(),payload:expr.split_once(',').map_or("",|(_,s)|s).to_owned(),proxy:name.clone()});
                         stages.push(RuleStage::Condition(p,name));
                     }
                     Err(reason)=>warnings.push(format!("rule #{} {kind}: {reason}",index+1))
