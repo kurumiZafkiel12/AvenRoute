@@ -80,9 +80,11 @@ pub struct RuleSummary {
     pub proxy: String,
 }
 
+type Record = (RuleSummary, Option<Box<(String,String)>>);
+
 pub struct Router {
     stages: Vec<RuleStage>,
-    records: Vec<(RuleSummary,Option<Box<(String,String)>>)>,
+    records: Vec<Record>,
     indices: Vec<usize>,
     default_target: String,
     global_target: String,
@@ -293,7 +295,7 @@ impl Router {
                     if let Some(h) = host
                         && let Some((t,n)) = map.get(h)
                     {
-                        *index=*n;
+                        *index = *n;
                         return (t.clone(), effective_target, cached_ips);
                     }
                 }
@@ -301,7 +303,7 @@ impl Router {
                     if let Some(h) = host
                         && let Some((t,n)) = trie.find(h)
                     {
-                        *index=*n;
+                        *index = *n;
                         return (t.to_owned(), effective_target, cached_ips);
                     }
                 }

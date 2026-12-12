@@ -124,6 +124,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for VlessStream<S> {
     }
 }
 
+#[expect(clippy::too_many_arguments, reason="Keep the established protocol adapter signature")]
 pub(super) async fn connect_vless_over(
     mut stream: BoxStream,
     server: &str,

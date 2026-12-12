@@ -154,7 +154,7 @@ pub fn seal_ss_udp_packet(
                 .encrypt_in_place((&nonce).into(), b"", &mut plain)
         }
     }
-    .map_err(|_| io::Error::new(io::ErrorKind::Other, "SS UDP encrypt failed"))?;
+    .map_err(|_| io::Error::other("SS UDP encrypt failed"))?;
 
     let mut pkt = Vec::with_capacity(salt.len() + plain.len());
     pkt.extend_from_slice(&salt);
@@ -668,12 +668,12 @@ async fn exchange_hysteria2_udp(
     let mut ctrl = conn
         .open_uni()
         .await
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
+        .map_err(io::Error::other)?;
     ctrl.write_all(&[0x00, 0x04, 0x00]).await?;
     let (mut auth_s, mut auth_r) = conn
         .open_bi()
         .await
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
+        .map_err(io::Error::other)?;
     let mut qpack = vec![0x00, 0x00, 0xD4, 0xD7, 0x50, 8];
     qpack.extend_from_slice(b"hysteria");
     qpack.extend_from_slice(&[0x51, 5]);
@@ -693,12 +693,12 @@ async fn exchange_hysteria2_udp(
 
     let dgram = build_hysteria2_udp_datagram(1, 1, target, payload);
     conn.send_datagram(dgram.into())
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("Hy2 datagram send: {e}")))?;
+        .map_err(|e| io::Error::other(format!("Hy2 datagram send: {e}")))?;
 
     let resp = timeout(UDP_PROXY_TIMEOUT, conn.read_datagram())
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "Hy2 UDP recv timeout"))?
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
+        .map_err(io::Error::other)?;
     if resp.len() < 9 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -768,11 +768,11 @@ async fn exchange_tuic_udp(
 
     let mut token = [0u8; 32];
     conn.export_keying_material(&mut token, uuid.as_bytes(), password.as_bytes())
-        .map_err(|_| io::Error::new(io::ErrorKind::Other, "TUIC exporter failed"))?;
+        .map_err(|_| io::Error::other("TUIC exporter failed"))?;
     let mut auth_s = conn
         .open_uni()
         .await
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
+        .map_err(io::Error::other)?;
     let mut auth = Vec::with_capacity(50);
     auth.extend_from_slice(&[0x05, 0x00]);
     auth.extend_from_slice(uuid.as_bytes());
@@ -791,12 +791,12 @@ async fn exchange_tuic_udp(
     dgram.extend_from_slice(payload);
 
     conn.send_datagram(dgram.into())
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("TUIC datagram send: {e}")))?;
+        .map_err(|e| io::Error::other(format!("TUIC datagram send: {e}")))?;
 
     let resp = timeout(UDP_PROXY_TIMEOUT, conn.read_datagram())
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "TUIC UDP recv timeout"))?
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
+        .map_err(io::Error::other)?;
     if resp.len() < 12 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,

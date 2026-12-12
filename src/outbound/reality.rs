@@ -58,6 +58,7 @@ impl Tls13Cipher {
     }
 }
 
+#[expect(clippy::large_enum_variant, reason="Keep existing inline protocol state without adding heap allocations")]
 enum TrafficKey {
     Aes128(Aes128Gcm),
     Aes256(Aes256Gcm),
@@ -81,7 +82,7 @@ impl TrafficKey {
             Self::Aes256(c) => c.encrypt_in_place(nonce.into(), aad, buf),
             Self::ChaCha20(c) => c.encrypt_in_place(nonce.into(), aad, buf),
         };
-        res.map_err(|_| io::Error::new(io::ErrorKind::Other, "TLS 1.3 encrypt failed"))
+        res.map_err(|_| io::Error::other("TLS 1.3 encrypt failed"))
     }
 
     fn decrypt(&self, nonce: &[u8; 12], aad: &[u8], buf: &mut Vec<u8>) -> io::Result<()> {
@@ -626,7 +627,7 @@ fn build_reality_client_hello(
     let aead = Aes256Gcm::new_from_slice(&auth_key).unwrap();
     let nonce: &[u8; 12] = client_random[20..32].try_into().unwrap();
     aead.encrypt_in_place(nonce.into(), &hs, &mut session_plain)
-        .map_err(|_| io::Error::new(io::ErrorKind::Other, "Reality SessionID encrypt failed"))?;
+        .map_err(|_| io::Error::other("Reality SessionID encrypt failed"))?;
 
     let sid_start = 4 + session_id_offset_in_body;
     hs[sid_start..sid_start + 32].copy_from_slice(&session_plain);

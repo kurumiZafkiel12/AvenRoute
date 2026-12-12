@@ -93,21 +93,21 @@ impl AsyncWrite for QuicBiStream {
         let this = self.get_mut();
         Pin::new(&mut this.send)
             .poll_write(cx, buf)
-            .map_err(|e| io::Error::new(io::ErrorKind::Other, e))
+            .map_err(io::Error::other)
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
         Pin::new(&mut this.send)
             .poll_flush(cx)
-            .map_err(|e| io::Error::new(io::ErrorKind::Other, e))
+            .map_err(io::Error::other)
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
         Pin::new(&mut this.send)
             .poll_shutdown(cx)
-            .map_err(|e| io::Error::new(io::ErrorKind::Other, e))
+            .map_err(io::Error::other)
     }
 }
 
@@ -186,6 +186,7 @@ pub fn pick_hy2_port(port: u16, ports: Option<&str>) -> u16 {
     443
 }
 
+#[expect(clippy::too_many_arguments, reason="Keep the established protocol adapter signature")]
 pub async fn connect_hysteria2(
     server: &str,
     port: u16,
@@ -237,19 +238,19 @@ pub async fn connect_hysteria2(
         // 1. Open HTTP/3 control stream (type 0x00) + empty SETTINGS frame (0x04, 0x00)
         // MUST stay open for the entire connection lifetime (RFC 9114 Section 6.2.1)
         let mut ctrl_send = conn.open_uni().await.map_err(|e| {
-            io::Error::new(io::ErrorKind::Other, format!("Hysteria2 ctrl stream: {e}"))
+            io::Error::other(format!("Hysteria2 ctrl stream: {e}"))
         })?;
         ctrl_send.write_all(&[0x00, 0x04, 0x00]).await?;
 
         // 2. Send Hysteria2 HTTP/3 POST /auth request with QPACK literal headers
         let (mut auth_send, mut auth_recv) = conn.open_bi().await.map_err(|e| {
-            io::Error::new(io::ErrorKind::Other, format!("Hysteria2 auth stream: {e}"))
+            io::Error::other(format!("Hysteria2 auth stream: {e}"))
         })?;
 
         let headers_frame = build_h3_auth_frame(password);
         auth_send.write_all(&headers_frame).await?;
         auth_send.finish().map_err(|e| {
-            io::Error::new(io::ErrorKind::Other, format!("Hysteria2 auth finish: {e}"))
+            io::Error::other(format!("Hysteria2 auth finish: {e}"))
         })?;
 
         read_auth_status(&mut auth_recv).await?;
@@ -272,8 +273,7 @@ pub async fn connect_hysteria2(
             if let Ok(mut map) = hy2_pool().lock() {
                 map.remove(&pool_key);
             }
-            return Err(io::Error::new(
-                io::ErrorKind::Other,
+            return Err(io::Error::other(
                 format!("Hysteria2 TCP stream: {e}"),
             ));
         }

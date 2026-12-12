@@ -75,6 +75,7 @@ impl SsCipher {
     }
 }
 
+#[expect(clippy::large_enum_variant, reason="Keep existing inline protocol state without adding heap allocations")]
 enum AeadKey {
     Aes128(Aes128Gcm),
     Aes256(Aes256Gcm),
@@ -102,7 +103,7 @@ impl AeadKey {
             Self::Aes256(c) => c.encrypt_in_place(nonce.into(), b"", buf),
             Self::ChaCha20(c) => c.encrypt_in_place(nonce.into(), b"", buf),
         };
-        res.map_err(|_| io::Error::new(io::ErrorKind::Other, "SS AEAD encrypt failed"))
+        res.map_err(|_| io::Error::other("SS AEAD encrypt failed"))
     }
 
     fn decrypt_in_place(&self, nonce: &[u8; 12], buf: &mut Vec<u8>) -> io::Result<()> {

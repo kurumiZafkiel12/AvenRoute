@@ -307,6 +307,7 @@ impl WgTransportSession {
     }
 }
 
+#[expect(clippy::too_many_arguments, reason="Keep the established protocol adapter signature")]
 pub async fn connect_wireguard(
     server: &str,
     port: u16,
@@ -423,14 +424,13 @@ pub async fn connect_wireguard(
             // Deliver received TCP data to bridge_side
             {
                 let sock = sockets.get_mut::<TcpSocket>(handle);
-                if sock.can_recv() {
-                    if let Ok(data) = sock.recv(|buf| (buf.len(), buf.to_vec()))
+                if sock.can_recv()
+                    && let Ok(data) = sock.recv(|buf| (buf.len(), buf.to_vec()))
                         && !data.is_empty()
                         && bridge_side.write_all(&data).await.is_err()
                     {
                         return;
                     }
-                }
                 if !sock.is_open() {
                     return;
                 }

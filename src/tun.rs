@@ -178,7 +178,7 @@ fn build_ipv4_udp_packet(
 #[cfg(any(windows, target_os = "linux", test))]
 fn ipv4_checksum(header: &[u8]) -> u16 {
     let mut sum = 0u32;
-    for chunk in header.chunks_exact(2) {
+    for chunk in header.as_chunks::<2>().0 {
         sum += u32::from(u16::from_be_bytes([chunk[0], chunk[1]]));
     }
     while (sum >> 16) != 0 {

@@ -9,6 +9,7 @@ use crate::route::Target;
 
 use super::transport::Transport;
 
+#[expect(clippy::too_many_arguments, reason="Keep the established protocol adapter signature")]
 pub(super) async fn connect_trojan_over(
     base: BoxStream,
     server: &str,

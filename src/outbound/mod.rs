@@ -81,6 +81,7 @@ fn check_udp_enabled(cfg: &ProxyConfig) -> io::Result<()> {
 }
 
 #[derive(Clone)]
+#[expect(clippy::large_enum_variant, reason="Keep existing inline protocol state without adding heap allocations")]
 enum OutboundEntry {
     Direct,
     Reject,
@@ -950,8 +951,7 @@ fn validate_http_probe_status(raw: &[u8]) -> io::Result<u16> {
         )
     })?;
     if !(200..400).contains(&code) {
-        return Err(io::Error::new(
-            io::ErrorKind::Other,
+        return Err(io::Error::other(
             format!("unexpected HTTP status {code}"),
         ));
     }

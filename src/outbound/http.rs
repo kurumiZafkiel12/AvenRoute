@@ -8,6 +8,7 @@ use crate::dns::DnsResolver;
 use crate::outbound::tls::{BoxStream, connect_tcp, wrap_profiled_tls};
 use crate::route::Target;
 
+#[expect(clippy::too_many_arguments, reason="Keep the established protocol adapter signature")]
 pub async fn connect_http(
     server: &str,
     port: u16,

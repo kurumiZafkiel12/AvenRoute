@@ -163,6 +163,7 @@ fn chacha_key_from_16(key16: &[u8; 16]) -> [u8; 32] {
     out
 }
 
+#[expect(clippy::large_enum_variant, reason="Keep existing inline protocol state without adding heap allocations")]
 enum BodyCipher {
     Aes128(Aes128Gcm),
     ChaCha20(ChaCha20Poly1305),
@@ -188,10 +189,10 @@ impl BodyCipher {
         match self {
             Self::Aes128(c) => c
                 .encrypt_in_place((&nonce).into(), b"", buf)
-                .map_err(|_| io::Error::new(io::ErrorKind::Other, "VMess AES encrypt failed")),
+                .map_err(|_| io::Error::other("VMess AES encrypt failed")),
             Self::ChaCha20(c) => c
                 .encrypt_in_place((&nonce).into(), b"", buf)
-                .map_err(|_| io::Error::new(io::ErrorKind::Other, "VMess ChaCha encrypt failed")),
+                .map_err(|_| io::Error::other("VMess ChaCha encrypt failed")),
             Self::None => Ok(()),
         }
     }
@@ -604,7 +605,7 @@ async fn open_session(
     Aes128Gcm::new_from_slice(&len_key)
         .unwrap()
         .encrypt_in_place((&len_iv).into(), &auth_id, &mut enc_len)
-        .map_err(|_| io::Error::new(io::ErrorKind::Other, "VMess header len seal failed"))?;
+        .map_err(|_| io::Error::other("VMess header len seal failed"))?;
 
     let hdr_key = kdf16(&ckey, &[b"VMess Header AEAD Key", &auth_id, &nonce]);
     let hdr_iv = kdf12(&ckey, &[b"VMess Header AEAD Nonce", &auth_id, &nonce]);
@@ -612,7 +613,7 @@ async fn open_session(
     Aes128Gcm::new_from_slice(&hdr_key)
         .unwrap()
         .encrypt_in_place((&hdr_iv).into(), &auth_id, &mut enc_hdr)
-        .map_err(|_| io::Error::new(io::ErrorKind::Other, "VMess header seal failed"))?;
+        .map_err(|_| io::Error::other("VMess header seal failed"))?;
 
     let mut packet = Vec::with_capacity(16 + enc_len.len() + 8 + enc_hdr.len());
     packet.extend_from_slice(&auth_id);

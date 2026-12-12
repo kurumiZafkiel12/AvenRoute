@@ -12,6 +12,7 @@ const TUIC_VERSION_V5: u8 = 0x05;
 const TUIC_CMD_AUTHENTICATE: u8 = 0x00;
 const TUIC_CMD_CONNECT: u8 = 0x01;
 
+#[expect(clippy::too_many_arguments, reason="Keep the established protocol adapter signature")]
 pub async fn connect_tuic(
     server: &str,
     port: u16,
@@ -45,8 +46,7 @@ pub async fn connect_tuic(
     let mut token = [0u8; 32];
     conn.export_keying_material(&mut token, uuid.as_bytes(), password.as_bytes())
         .map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::Other,
+            io::Error::other(
                 "TUIC v5 TLS keying material export failed",
             )
         })?;
@@ -54,7 +54,7 @@ pub async fn connect_tuic(
     let mut auth_stream = conn
         .open_uni()
         .await
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("TUIC auth stream: {e}")))?;
+        .map_err(|e| io::Error::other(format!("TUIC auth stream: {e}")))?;
     let mut auth_pkt = Vec::with_capacity(2 + 16 + 32);
     auth_pkt.push(TUIC_VERSION_V5);
     auth_pkt.push(TUIC_CMD_AUTHENTICATE);
@@ -63,13 +63,13 @@ pub async fn connect_tuic(
     auth_stream.write_all(&auth_pkt).await?;
     auth_stream
         .finish()
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("TUIC auth finish: {e}")))?;
+        .map_err(|e| io::Error::other(format!("TUIC auth finish: {e}")))?;
 
     // 2. TUIC v5 Connect bidirectional stream
     let (mut send, recv) = conn
         .open_bi()
         .await
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("TUIC connect stream: {e}")))?;
+        .map_err(|e| io::Error::other(format!("TUIC connect stream: {e}")))?;
     let mut req = Vec::with_capacity(64);
     req.push(TUIC_VERSION_V5);
     req.push(TUIC_CMD_CONNECT);

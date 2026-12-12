@@ -240,7 +240,7 @@ pub async fn wrap_ws(
 
     let (ws, _) = client_async(request, stream)
         .await
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("WS handshake failed: {e}")))?;
+        .map_err(|e| io::Error::other(format!("WS handshake failed: {e}")))?;
     Ok(Box::new(WsByteStream::new(ws)))
 }
 
@@ -283,7 +283,7 @@ impl AsyncRead for WsByteStream {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(None) => return Poll::Ready(Ok(())),
                 Poll::Ready(Some(Err(err))) => {
-                    return Poll::Ready(Err(io::Error::new(io::ErrorKind::Other, err)));
+                    return Poll::Ready(Err(io::Error::other(err)));
                 }
                 Poll::Ready(Some(Ok(Message::Binary(data)))) => {
                     self.read_buf = data;
@@ -314,13 +314,13 @@ impl AsyncWrite for WsByteStream {
         match Pin::new(&mut self.inner).poll_ready(cx) {
             Poll::Pending => return Poll::Pending,
             Poll::Ready(Err(err)) => {
-                return Poll::Ready(Err(io::Error::new(io::ErrorKind::Other, err)));
+                return Poll::Ready(Err(io::Error::other(err)));
             }
             Poll::Ready(Ok(())) => {}
         }
         let len = buf.len();
         if let Err(err) = Pin::new(&mut self.inner).start_send(Message::Binary(buf.to_vec())) {
-            return Poll::Ready(Err(io::Error::new(io::ErrorKind::Other, err)));
+            return Poll::Ready(Err(io::Error::other(err)));
         }
         Poll::Ready(Ok(len))
     }
@@ -328,12 +328,12 @@ impl AsyncWrite for WsByteStream {
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.inner)
             .poll_flush(cx)
-            .map_err(|e| io::Error::new(io::ErrorKind::Other, e))
+            .map_err(io::Error::other)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.inner)
             .poll_close(cx)
-            .map_err(|e| io::Error::new(io::ErrorKind::Other, e))
+            .map_err(io::Error::other)
     }
 }
