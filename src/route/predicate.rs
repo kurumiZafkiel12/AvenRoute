@@ -109,7 +109,14 @@ fn children(text: &str) -> Result<Vec<&str>, String> {
         }
         let mut depth = 0;
         let mut end = None;
+        let mut escaped = false;
+        let mut class = false;
         for (i, ch) in input.char_indices() {
+            if escaped {escaped=false;continue}
+            if ch=='\\' {escaped=true;continue}
+            if ch=='[' {class=true;}
+            if ch==']' {class=false;}
+            if class {continue}
             match ch {
                 '(' => depth += 1,
                 ')' => {
@@ -163,7 +170,7 @@ impl Predicate {
         let key = kind.trim().to_ascii_uppercase();
         let value = value.trim();
         if matches!(key.as_str(), "AND" | "OR" | "NOT") {
-            let mut parts = children(value)?
+            let mut parts = children(value).map_err(|e|format!("{e}；请检查逻辑规则内正则的括号、转义与逗号"))?
                 .into_iter()
                 .map(|s| Self::parse(s, sites, geo, depth + 1).map_err(|e| format!("({s}): {e}")))
                 .collect::<Result<Vec<_>, _>>()?;
@@ -275,4 +282,11 @@ impl Predicate {
             Self::Regex(r) => host.is_some_and(|h| r.is_match(h)),
         })
     }
+}
+
+#[test]
+fn logical_regex_boundaries() {
+    let p=r"((DOMAIN-REGEX,^a(b|c)[)]\(x{1,2}$),(DST-PORT,443))";
+    assert_eq!(children(p).unwrap(),[r"DOMAIN-REGEX,^a(b|c)[)]\(x{1,2}$","DST-PORT,443"]);
+    assert!(children("((DOMAIN-REGEX,^(x))").is_err());
 }
