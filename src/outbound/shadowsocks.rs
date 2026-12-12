@@ -14,9 +14,12 @@ use rand::RngCore;
 use sha1::Sha1;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 
+#[cfg(feature="full")]
 use crate::dns::DnsResolver;
 use crate::outbound::socks5::encode_socks_addr;
-use crate::outbound::tls::{BoxStream, connect_tcp};
+use crate::outbound::tls::BoxStream;
+#[cfg(feature="full")]
+use crate::outbound::tls::connect_tcp;
 use crate::route::Target;
 
 const TAG_LEN: usize = 16;
@@ -740,6 +743,7 @@ impl AsyncWrite for Ss2022Stream {
 }
 
 #[allow(dead_code)]
+#[cfg(feature="full")]
 pub async fn connect_shadowsocks(
     server: &str,
     port: u16,

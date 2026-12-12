@@ -1,6 +1,6 @@
 [package]
 name = "avenroute"
-version = "0.1.7"
+version = "0.1.8"
 edition = "2024"
 description = "A pure-Rust proxy core with Mihomo YAML import, multi-protocol outbounds, routing, DNS, and Clash API"
 
@@ -9,56 +9,67 @@ name = "AvenRoute"
 path = "src/main.rs"
 
 [features]
+default = ["full"]
+lite = ["blake3/pure"]
+full = ["tokio/full", "dep:aes", "dep:blake2", "dep:bytes", "dep:crc32fast", "dep:futures-util", "dep:h2", "dep:hmac", "dep:ring", "dep:x509-parser", "dep:http", "dep:httparse", "dep:maxminddb", "dep:quinn", "dep:qpack", "dep:reqwest", "dep:rustls", "dep:serde_json", "dep:sha2", "dep:smoltcp", "dep:tokio-rustls", "dep:tokio-tungstenite", "dep:toml", "dep:uuid", "dep:webpki-roots", "dep:x25519-dalek", "dep:regex", "dep:prost", "dep:wintun"]
 # Keep the native build toolchain optional for the default rustls build.
-chrome-tls = ["dep:brotli-decompressor", "dep:rama-boring", "dep:rama-boring-tokio", "dep:webpki-root-certs"]
+chrome-tls = ["full", "dep:brotli-decompressor", "dep:rama-boring", "dep:rama-boring-tokio", "dep:webpki-root-certs"]
 
 [dependencies]
 brotli-decompressor = { version = "5", optional = true }
 rama-boring = { version = "0.6.20", optional = true }
 rama-boring-tokio = { version = "0.6.20", optional = true }
 webpki-root-certs = { version = "1", optional = true }
-aes = "0.8"
+aes = { optional = true, version = "0.8" }
 aes-gcm = "0.10"
 base64 = "0.22"
-blake2 = "0.10"
+blake2 = { optional = true, version = "0.10" }
 blake3 = "1"
-bytes = "1"
+bytes = { optional = true, version = "1" }
 chacha20poly1305 = "0.10"
-crc32fast = "1"
-futures-util = "0.3"
-h2 = "0.4"
+crc32fast = { optional = true, version = "1" }
+futures-util = { optional = true, version = "0.3" }
+h2 = { optional = true, version = "0.4" }
 hkdf = "0.12"
-hmac = "0.12"
-ring = "0.17"
-x509-parser = "0.18"
-http = "1"
-httparse = "1"
+hmac = { optional = true, version = "0.12" }
+ring = { optional = true, version = "0.17" }
+x509-parser = { optional = true, version = "0.18" }
+http = { optional = true, version = "1" }
+httparse = { optional = true, version = "1" }
 ipnet = { version = "2", features = ["serde"] }
-maxminddb = "0.24"
+maxminddb = { optional = true, version = "0.24" }
 md-5 = "0.10"
-quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
-qpack = { version = "0.1.0", default-features = false }
+quinn = { optional = true, version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+qpack = { optional = true, version = "0.1.0", default-features = false }
 rand = "0.8"
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+reqwest = { optional = true, version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+rustls = { optional = true, version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { optional = true, version = "1" }
 serde_yaml = "0.9"
 sha1 = "0.10"
-sha2 = "0.10"
-smoltcp = { version = "0.12", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp"] }
-tokio = { version = "1", features = ["full"] }
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "logging", "tls12"] }
-tokio-tungstenite = "0.24"
-toml = "0.9"
-uuid = "1"
-webpki-roots = "0.26"
-x25519-dalek = { version = "2", features = ["static_secrets"] }
-regex = { version = "1.13.2", default-features = false, features = ["std", "perf", "unicode"] }
-prost = { version = "0.14.6", default-features = false, features = ["derive", "std"] }
+sha2 = { optional = true, version = "0.10" }
+smoltcp = { optional = true, version = "0.12", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp"] }
+tokio = { version = "1", features = ["rt","macros","net","io-util","time","sync"] }
+tokio-rustls = { optional = true, version = "0.26", default-features = false, features = ["ring", "logging", "tls12"] }
+tokio-tungstenite = { optional = true, version = "0.24" }
+toml = { optional = true, version = "0.9" }
+uuid = { optional = true, version = "1" }
+webpki-roots = { optional = true, version = "0.26" }
+x25519-dalek = { optional = true, version = "2", features = ["static_secrets"] }
+regex = { optional = true, version = "1.13.2", default-features = false, features = ["std", "perf", "unicode"] }
+prost = { optional = true, version = "0.14.6", default-features = false, features = ["derive", "std"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
-wintun = "0.5"
+wintun = { optional = true, version = "0.5" }
+
+[profile.router]
+inherits = "release"
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
