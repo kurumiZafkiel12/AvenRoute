@@ -1,4 +1,14 @@
 use std::io;
+#[cfg(windows)]
+mod journal;
+
+#[cfg(windows)]
+pub(crate) fn recover_windows() -> io::Result<()> {
+    let path = std::env::current_exe()?.with_file_name("wintun.dll");
+    let driver = unsafe { wintun::load_from_path(path) }.map_err(io::Error::other)?;
+    journal::Journal::acquire()?.recover(&driver)
+}
+
 #[cfg(any(windows, target_os = "linux", test))]
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::{Arc, RwLock};
@@ -205,6 +215,8 @@ impl WindowsTun {
         // SAFETY: load the driver from the executable's directory explicitly.
         let wintun = unsafe { wintun::load_from_path(&path) }
             .map_err(|e| io::Error::other(format!("failed to load wintun.dll: {e}")))?;
+        let journal = journal::Journal::acquire()?;
+        journal.recover(&wintun)?;
         let adapter =
             wintun::Adapter::create(&wintun, name, "AvenRoute TUN", None).map_err(|e| {
                 io::Error::other(format!(
@@ -260,12 +272,18 @@ impl WindowsTun {
             .map_err(|e| io::Error::other(format!("failed to start Wintun session: {e}")))?;
         let name = adapter.get_name().map_err(io::Error::other)?;
         let mut routes = WindowsRoutes {
-            index,
+            journal, name: name.clone(), guid: adapter.get_guid(), index,
             installed: Vec::new(),
         };
         for prefix in prefixes {
-            routes.update("add", prefix)?;
-            routes.installed.push(prefix);
+            let mut planned = routes.installed.clone();
+            planned.push(prefix);
+            routes.journal.sync(index, &name, routes.guid, &planned)?;
+            if let Err(error) = WindowsRoutes::update(index, "add", prefix) {
+                routes.journal.sync(index, &name, routes.guid, &routes.installed)?;
+                return Err(error);
+            }
+            routes.installed = planned;
         }
         Ok(Self {
             routes,
@@ -453,13 +471,16 @@ pub(crate) async fn validate_capture<'a>(
 
 #[cfg(windows)]
 struct WindowsRoutes {
+    journal: journal::Journal,
+    name: String,
+    guid: u128,
     index: u32,
     installed: Vec<ipnet::IpNet>,
 }
 
 #[cfg(windows)]
 impl WindowsRoutes {
-    fn update(&self, action: &str, route: ipnet::IpNet) -> io::Result<()> {
+    fn update(index: u32, action: &str, route: ipnet::IpNet) -> io::Result<()> {
         let (family, next_hop) = match route {
             ipnet::IpNet::V4(_) => ("ipv4", "nexthop=0.0.0.0"),
             ipnet::IpNet::V6(_) => ("ipv6", "nexthop=::"),
@@ -471,7 +492,7 @@ impl WindowsRoutes {
                 action,
                 "route",
                 &format!("prefix={route}"),
-                &format!("interface={}", self.index),
+                &format!("interface={index}"),
                 next_hop,
                 "store=active",
             ],
@@ -482,9 +503,14 @@ impl WindowsRoutes {
 #[cfg(windows)]
 impl Drop for WindowsRoutes {
     fn drop(&mut self) {
-        for &route in self.installed.iter().rev() {
-            if let Err(error) = self.update("delete", route) {
+        for i in (0..self.installed.len()).rev() {
+            if let Err(error) = Self::update(self.index, "delete", self.installed[i]) {
                 eprintln!("[warn] {error}");
+                continue;
+            }
+            self.installed.remove(i);
+            if let Err(error) = self.journal.sync(self.index, &self.name, self.guid, &self.installed) {
+                eprintln!("[warn] TUN journal: {error}");
             }
         }
     }

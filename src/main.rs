@@ -32,6 +32,11 @@ const EXAMPLE: &str = include_str!("../avenroute.example.toml");
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<String> = env::args().skip(1).collect();
+    #[cfg(windows)]
+    if args.as_slice() == ["--recover-tun"] {
+        tun::recover_windows()?;
+        return Ok(());
+    }
     let config_path: Option<PathBuf> = match args.as_slice() {
         [] => None,
         [arg] if arg == "--version" || arg == "-v" => {
@@ -300,6 +305,22 @@ async fn main() -> Result<(), Box<dyn Error>> {
 }
 
 async fn wait_for_shutdown() -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        use tokio::signal::windows::{ctrl_close, ctrl_logoff, ctrl_shutdown};
+        let (mut close, mut logoff, mut shutdown) = (ctrl_close()?, ctrl_logoff()?, ctrl_shutdown()?);
+        tokio::select! {
+            _ = close.recv() => Ok(()),
+            _ = logoff.recv() => Ok(()),
+            _ = shutdown.recv() => Ok(()),
+            result = wait_for_stop() => result,
+        }
+    }
+    #[cfg(not(windows))]
+    wait_for_stop().await
+}
+
+async fn wait_for_stop() -> std::io::Result<()> {
     #[cfg(windows)]
     if let Some(path) = std::env::var_os("AVENROUTE_STOP_FILE") {
         let path = std::path::PathBuf::from(path);
