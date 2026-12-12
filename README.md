@@ -113,6 +113,11 @@ cargo test
 cargo build --release
 python tests/smoke.py target/release/AvenRoute.exe
 ```
-### Windows 0.1.6
+### Windows 0.1.7
+
+Use AvenRoute.exe. The Rust package remains avenroute. GET /rules includes ordered raw entries, active status, grouped reasons and counts. GET /rules/diagnose?host=example.com&port=443&network=tcp reports the one-based matching index and target. Zero means the default or mode override. The same controller authentication applies.
+
+GEOSITE uses geosite-path (alias geodata-path), then a local file provider with matching category name and behavior domain, then geosite.dat beside the configuration. Nested AND, OR and NOT support NETWORK, DST-PORT, domain tests, CIDR, GEOSITE and GEOIP. Missing country data disables logical country checks to avoid inverting an unavailable lookup. Supply Country.mmdb as well as geosite.dat for such profiles. Ordinary GEOIP keeps its existing best-effort country lookup. An active entry denotes successful compilation, not guaranteed DNS or database coverage.
+
 
 Use explicit tun.route-address networks and keep upstream addresses outside capture networks. Route ownership is journaled beside the standalone binary or under ProgramData/Kazenlo for managed deployments. Run AvenRoute.exe --recover-tun with the driver present to handle a stale journal after the owning process exited. Keep the directory administrator-writable only. Recovery can refuse to act on a changed interface. Verify cleanup on the target Windows host.

@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.7
+
+- Retain declared rule positions and report inactive GEOSITE and nested logic. Use the same evaluator for TCP, UDP and diagnostics.
+- Print recovery outcomes even for empty journals. Preserve damaged metadata on explicit quarantine.
+- Preserve AvenRoute.exe and gate signed release artifacts.
+
+
 ## 0.1.6
 
 - Validate explicit Windows capture ranges against known DNS, proxy, listener, DIRECT and adapter addresses before changing routes.

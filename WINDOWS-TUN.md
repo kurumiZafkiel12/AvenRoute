@@ -26,3 +26,7 @@
 启动失败时，先看 stderr；明确启用 TUN 时，内核会在驱动、网卡地址、MTU 或会话配置失败后退出。无管理员 Windows 实测覆盖缺 DLL、无效 DLL、拒绝当前目录的 DLL，以及退出后端口释放。实际接管网卡和管理员退出恢复仍待验收。
 
 [Wintun 官方文档与驱动](https://www.wintun.net/)
+
+### 0.1.7 恢复输出
+
+`AvenRoute.exe --recover-tun` 成功输出 TUN-RECOVERED 和计数（包含 0），失败输出 TUN-RECOVERED-FAILED 和原因。损坏记录可用 `AvenRoute.exe --recover-tun --force` 在取得排他锁后隔离。无法确认归属的路由不会被删除，请用 netsh 和 Get-NetAdapter 复查。便携版客户端要求受保护的 Program Files 一级子目录，系统代理作用于当前提权账户。
