@@ -694,9 +694,18 @@ impl DnsListener {
         let Some(addr) = listener_addr(config)? else {
             return Ok(None);
         };
-        let tcp = TcpListener::bind(addr).await?;
-        let udp = Arc::new(UdpSocket::bind(tcp.local_addr()?).await?);
-        Ok(Some(Self { udp, tcp }))
+        // A dynamically allocated TCP port may already host an exclusive UDP service.
+        let mut retries = if addr.port() == 0 { 8 } else { 0 };
+        loop {
+            let tcp = TcpListener::bind(addr).await?;
+            match UdpSocket::bind(tcp.local_addr()?).await {
+                Ok(udp) => return Ok(Some(Self { udp: Arc::new(udp), tcp })),
+                Err(err) if retries > 0 && matches!(
+                    err.kind(), io::ErrorKind::AddrInUse | io::ErrorKind::PermissionDenied
+                ) => retries -= 1,
+                Err(err) => return Err(err),
+            }
+        }
     }
 
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
