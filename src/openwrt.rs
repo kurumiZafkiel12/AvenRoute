@@ -108,11 +108,16 @@ impl Policy {
     fn compile(cfg: Config, base: &Path) -> io::Result<Self> {
         let mut providers = BTreeMap::new();
         let mut remaining = 8usize << 20;
+        let mut storage = 16usize << 20;
         for (key, provider) in cfg.rule_providers {
             if provider.r#type != "file" || provider.format != "mrs" {
                 return Err(bad());
             }
-            let file = std::fs::File::open(base.join(provider.path))?;
+            let path = base.join(provider.path);
+            if !std::fs::metadata(&path)?.is_file() {
+                return Err(bad());
+            }
+            let file = std::fs::File::open(path)?;
             if !file.metadata()?.is_file() {
                 return Err(bad());
             }
@@ -123,6 +128,9 @@ impl Policy {
             )?;
             remaining = remaining.checked_sub(data.len()).ok_or_else(bad)?;
             let set = mrs::Set::read(&data, &provider.behavior)?;
+            storage = storage
+                .checked_sub(set.storage())
+                .ok_or_else(|| io::Error::other("MRS exceeds 16 MiB router memory budget"))?;
             providers.insert(key, Arc::new(set));
         }
         for (i, n) in cfg.proxies.iter().enumerate() {
