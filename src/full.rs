@@ -190,6 +190,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         if !cfg.tun.route_addresses.is_empty() {
             egress::enable()?;
             if cfg.rules.iter().any(|r|match r{
+                config::RawRule::Mrs(_)=>false,
                 config::RawRule::Structured{kind,target,..}=>matches!(kind.to_ascii_uppercase().as_str(),"GEOIP"|"GEOSITE") && target.eq_ignore_ascii_case("DIRECT"),
                 config::RawRule::Mihomo(s)=>{let mut it=s.split(',').map(str::trim);
                     matches!(it.next().unwrap_or_default().to_ascii_uppercase().as_str(),"GEOIP"|"GEOSITE") && it.nth(1).is_some_and(|t|t.eq_ignore_ascii_case("DIRECT"))}

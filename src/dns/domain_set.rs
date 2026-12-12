@@ -12,6 +12,7 @@ const MAX_DATABASE_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Default, Clone)]
 pub(crate) struct DomainSet {
+    mrs: Option<std::sync::Arc<crate::mrs::Set>>,
     exact: HashSet<String>,
     suffix: HashSet<String>,
     keywords: Vec<String>,
@@ -22,6 +23,10 @@ impl DomainSet {
     pub(crate) fn from_provider(rules: &[RawRule]) -> Self {
         let mut set = Self::default();
         for rule in rules {
+            if let RawRule::Mrs(s)=rule && matches!(s.as_ref(),crate::mrs::Set::Domains{..}) {
+                set.mrs=Some(s.clone());
+                continue;
+            }
             let RawRule::Structured { kind, value, .. } = rule else {
                 continue;
             };
@@ -37,14 +42,14 @@ impl DomainSet {
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.exact.is_empty()
+        self.mrs.is_none() && self.exact.is_empty()
             && self.suffix.is_empty()
             && self.keywords.is_empty()
             && self.regex.is_empty()
     }
 
     pub(crate) fn matches(&self, host: &str) -> bool {
-        self.exact.contains(host)
+        self.mrs.as_ref().is_some_and(|x|x.domain(host)) || self.exact.contains(host)
             || std::iter::once(host)
                 .chain(
                     host.match_indices('.')
