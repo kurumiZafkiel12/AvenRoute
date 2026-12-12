@@ -14,7 +14,7 @@ d=$(mktemp -d) && tar -C "$d" -xzf AvenRoute-0.1.9-openwrt-mipsel_24kc.tar.gz &&
 
 ## 可选分流
 
-在 /etc 放置已核验的 MRS v1 文件，修改 YAML。路由器只读本地文件，路径相对配置所在目录。压缩文件合计最多 8 MiB，单个解压上限 4 MiB，索引合计最多 16 MiB。峰值内存高于索引大小。
+在 /etc 放置已核验的 MRS v1 文件，修改 YAML。路由器只读本地文件，路径相对配置所在目录。压缩文件合计最多 8 MiB，Zstd 窗口上限 8 MiB，单个解压上限 4 MiB，索引合计最多 16 MiB。峰值内存高于索引大小。
 
 ```yaml
 sniff-tcp: true

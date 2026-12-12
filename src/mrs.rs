@@ -56,7 +56,8 @@ impl Set {
     }
     pub fn read(data: &[u8], behavior: &str) -> io::Result<Self> {
         let mut reader =
-            StreamingDecoder::new_with_max_window_size(data, MAX as u64).map_err(|_| invalid())?;
+            // Zstd streaming encoders can declare an 8 MiB window even for small files.
+            StreamingDecoder::new_with_max_window_size(data, MAX.max(8 << 20) as u64).map_err(|_| invalid())?;
         let mut buf = Vec::new();
         reader.by_ref().take(MAX as u64 + 1).read_to_end(&mut buf)?;
         if buf.len() > MAX
