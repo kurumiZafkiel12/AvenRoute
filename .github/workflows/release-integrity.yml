@@ -1,0 +1,50 @@
+name: Release integrity
+on:
+  push:
+    tags: ['v*']
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        required: true
+        type: string
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ inputs.tag || github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Check protected branch ancestry
+        run: |
+          set -eu
+          for branch in main release/0.1.x; do
+            if git merge-base --is-ancestor "refs/tags/$TAG" "origin/$branch" &&
+               gh api "repos/$GITHUB_REPOSITORY/branches/${branch//\//%2F}" --jq .protected | grep -qx true; then
+              exit 0
+            fi
+          done
+          exit 1
+      - name: Verify every release asset and body
+        if: github.event_name != 'push'
+        run: |
+          set -eu
+          mkdir dist
+          gh release download "$TAG" -D dist
+          gh release view "$TAG" --json body --jq .body > description
+          cd dist
+          test -s SHA256SUMS.txt
+          sha256sum --strict -c SHA256SUMS.txt
+          for asset in *; do
+            if [ "$asset" != SHA256SUMS.txt ]; then
+              digest=$(sha256sum "$asset")
+              grep -Fqx "$digest" SHA256SUMS.txt
+              grep -Fq "$digest" ../description
+            fi
+          done
