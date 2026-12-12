@@ -34,7 +34,9 @@ pub async fn start_tun(cfg: TunConfig, router: Arc<RwLock<Arc<Router>>>) -> io::
             format!("Linux TUN `{name}` MTU is {mtu}, but tun.mtu is {configured}"),
         ));
     }
-    let fd = AsyncFd::new(fd)?;
+    // SAFETY: attach returns an owned File. Its descriptor remains stable until
+    // deregistration; the read/write paths only borrow the file by shared reference.
+    let fd = unsafe { AsyncFd::register(fd) }?;
     // AnyIP uses this internal address as its next hop; it does not configure the device.
     let tcp = TcpLayer::new(Ipv4Addr::new(198, 18, 0, 1), None, mtu);
     let (tx, mut outgoing) = mpsc::channel::<Vec<u8>>(256);
