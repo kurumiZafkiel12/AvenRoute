@@ -6,6 +6,20 @@ A Rust-native proxy core supporting **Mihomo (Clash Meta) YAML import**, multi-p
 
 Windows TUN 静态冲突检查仅覆盖 IP-CIDR 类 DIRECT 规则。GEOIP/GEOSITE 指向 DIRECT 时提示动态冲突风险。接管前选择处于运行状态且有默认路由的物理接口，按路由与接口度量值排序。网络切换后请重启内核。域名规则需使用 ASCII Punycode。
 
+## MRS rules
+
+Use `format: mrs` with `behavior: domain` or `ipcidr` for [Mihomo MRS v1](https://github.com/MetaCubeX/mihomo/blob/Meta/rules/provider/mrs_reader.go). Full builds support HTTP and file providers. A failed download can reuse a previously validated cache. Check startup warnings or enable strict-routing. OpenWrt accepts local files only.
+
+```yaml
+rule-providers:
+  sites: {type: file, path: sites.mrs, behavior: domain, format: mrs}
+  nets: {type: file, path: nets.mrs, behavior: ipcidr, format: mrs}
+rules:
+  - RULE-SET,sites,DIRECT
+  - RULE-SET,nets,DIRECT,no-resolve
+  - MATCH,REJECT
+```
+
 ## Run
 
 ### Mihomo YAML (recommended)
