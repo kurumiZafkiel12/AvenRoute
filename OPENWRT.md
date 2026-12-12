@@ -38,4 +38,4 @@ iptables -t nat -S | grep AVENROUTE
 /usr/libexec/avenroute-lan --clean
 ```
 
-CI 构建步骤见 .github/workflows/router.yml。开发机可用 `cargo test --locked --no-default-features --features openwrt`。发布版名称和版本与桌面端内核一致。
+CI 构建步骤见 .github/workflows/openwrt.yml。开发机可用 `cargo test --locked --no-default-features --features openwrt`。发布版名称和版本与桌面端内核一致。

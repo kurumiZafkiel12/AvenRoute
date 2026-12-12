@@ -46,11 +46,11 @@ jobs:
           file "$bin" | grep 'LSB.*MIPS'
           mkdir -p sysroot/lib
           cp -L "$tc"/lib/libc.so sysroot/lib/ld-musl-mipsel-sf.so.1
-          cp -L "$tc"/lib/lib*.so* sysroot/lib/ 2>/dev/null || true
+          cp -L "$tc"/lib/libgcc_s.so.1 sysroot/lib/
           version=$(awk -F'"' '/^version =/{print $2;exit}' Cargo.toml)
           qemu-mipsel -L sysroot "$bin" --version | grep -Fx "AvenRoute $version"
           qemu-mipsel -L sysroot "$bin" --firewall openwrt/etc/avenroute.yaml | diff - <(printf '1082\n192.0.2.10\n')
-          version=$(awk -F'"' '/^version =/{print $2;exit}' Cargo.toml)
+          python3 tests/router_relay.py qemu-mipsel -L sysroot "$bin"
           tar --owner=0 --group=0 -C openwrt -czf "AvenRoute-$version-openwrt-mipsel_24kc.tar.gz" etc usr
       - uses: actions/upload-artifact@v4
         with:

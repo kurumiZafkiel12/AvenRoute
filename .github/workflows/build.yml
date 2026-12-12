@@ -13,7 +13,7 @@ permissions:
 
 jobs:
   router:
-    uses: ./.github/workflows/router.yml
+    uses: ./.github/workflows/openwrt.yml
   linux:
     runs-on: ubuntu-latest
     strategy:
