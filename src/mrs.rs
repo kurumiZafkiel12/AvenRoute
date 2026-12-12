@@ -4,7 +4,10 @@ use std::{
     io::{self, Read},
     net::{IpAddr, Ipv6Addr},
 };
+#[cfg(feature = "full")]
 const MAX: usize = 32 << 20;
+#[cfg(not(feature = "full"))]
+const MAX: usize = 4 << 20;
 
 #[derive(Debug)]
 pub enum Set {
@@ -40,6 +43,17 @@ fn bit(words: &[u64], n: usize) -> bool {
     words.get(n / 64).is_some_and(|v| v & (1 << (n % 64)) != 0)
 }
 impl Set {
+    #[cfg(not(feature = "full"))]
+    pub fn storage(&self) -> usize {
+        match self {
+            Self::Domains {
+                offsets,
+                labels,
+                leaves,
+            } => offsets.capacity() * 4 + labels.capacity() + leaves.capacity() * 8,
+            Self::Ranges(r) => r.capacity() * std::mem::size_of::<(IpAddr, IpAddr)>(),
+        }
+    }
     pub fn read(data: &[u8], behavior: &str) -> io::Result<Self> {
         let mut reader =
             StreamingDecoder::new_with_max_window_size(data, MAX as u64).map_err(|_| invalid())?;
