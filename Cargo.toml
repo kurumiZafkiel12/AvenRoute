@@ -3,6 +3,7 @@ name = "avenroute"
 version = "0.1.9"
 edition = "2024"
 description = "A pure-Rust proxy core with Mihomo YAML import, multi-protocol outbounds, routing, DNS, and Clash API"
+license = "GPL-3.0-only"
 
 [[bin]]
 name = "AvenRoute"
