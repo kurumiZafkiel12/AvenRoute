@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.9 (candidate)
+
+- Add domain and IP MRS v1 providers with validated cache fallback.
+- Reject invalid port values and report ignored log-level and tun.stack fields.
+- Migrate Linux TUN registration and propagate packet/stream errors.
+- OpenWrt supports optional Host/SNI routing, local MRS, pinned IPv4 node resolution, configurable concurrency and opt-in DNS redirection to the router resolver. Check prerequisites before installation.
+
 ## 0.1.8
 
 合并连续域名规则并保留首条匹配及真实序号。精简规则记录，缓存 GEOSITE，修复 DNS 别名、逻辑正则和 IDN 告警。Windows 按物理出口绑定 TUN 出站，加入 Clippy 门禁。增加 Linux TCP redir-port 和 OpenWrt MIPS 构建。

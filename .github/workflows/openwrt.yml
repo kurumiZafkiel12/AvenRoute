@@ -18,6 +18,7 @@ jobs:
       - name: Test AvenRoute and transparent TCP
         run: |
           set -euo pipefail
+          sh -n openwrt/usr/libexec/avenroute-preflight
           sh -n openwrt/usr/libexec/avenroute-lan
           sh -n openwrt/etc/init.d/avenroute
           flags="--locked --no-default-features --features openwrt"
