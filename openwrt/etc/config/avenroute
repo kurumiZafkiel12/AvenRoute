@@ -1,2 +1,3 @@
 config router 'main'
     option interface 'br-lan'
+    option redirect_dns '0'
