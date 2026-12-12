@@ -3,13 +3,15 @@ USE_PROCD=1
 START=95
 STOP=10
 start_service() {
-    local lan
+    local lan dns
+    dns=$(uci -q get avenroute.main.redirect_dns) || dns=0
+    case "$dns" in 0|1) ;; *) return 1;; esac
     lan=$(uci -q get avenroute.main.interface) || return 1
     case "$lan" in ''|*[!a-zA-Z0-9_.-]*|-*) return 1;; esac
     [ -e "/sys/class/net/$lan" ] || return 1
     /usr/bin/AvenRoute --check /etc/avenroute.yaml || return 1
     procd_open_instance
-    procd_set_param command /usr/libexec/avenroute-lan "$lan"
+    procd_set_param command /usr/libexec/avenroute-lan "$lan" "$dns"
     procd_set_param file /etc/avenroute.yaml /etc/config/avenroute
     procd_set_param respawn 3600 5 5
     procd_set_param stdout 1
