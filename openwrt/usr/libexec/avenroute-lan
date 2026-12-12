@@ -17,15 +17,22 @@ lan=$1
 core=/usr/bin/AvenRoute
 cfg=/etc/avenroute.yaml
 if grep -q CHANGE-ME "$cfg"; then echo "Configure the SS node first" >&2; exit 1; fi
-data=$("$core" --firewall "$cfg")
-set -- $data
+umask 077
+state=$(mktemp /tmp/avenroute.XXXXXX)
+"$core" --lan "$cfg" > "$state" &
+pid=$!
+trap 'trap - EXIT INT TERM; clean || :; kill "$pid" 2>/dev/null || :; wait "$pid" || :; rm -f "$state"' EXIT
+trap 'exit 0' TERM INT
+attempt=0
+until grep -qx READY "$state"; do
+    kill -0 "$pid"
+    attempt=$((attempt+1))
+    [ "$attempt" -le 30 ] || exit 1
+    sleep 1
+done
+set -- $(sed '$d' "$state")
 port=$1
 shift
-"$core" -f "$cfg" &
-pid=$!
-trap 'trap - EXIT INT TERM; clean || :; kill "$pid" 2>/dev/null || :; wait "$pid" || :' EXIT
-trap 'exit 0' TERM INT
-sleep 1
 kill -0 "$pid"
 nat -N AVENROUTE
 nat -A AVENROUTE ! -i "$lan" -j RETURN
