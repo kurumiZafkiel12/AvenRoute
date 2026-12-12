@@ -1,0 +1,31 @@
+#!/bin/sh
+# Run on the target before installing. No rules or services are changed.
+set -eu
+fail() { echo "FAIL $*" >&2; exit 1; }
+lan=${1:-br-lan}
+[ -d "/sys/class/net/$lan" ] || fail "missing LAN interface $lan"
+case "$(uname -m)" in mips*) ;; *) fail "MIPS required";; esac
+if command -v opkg >/dev/null; then
+    opkg print-architecture | grep -qw mipsel_24kc || fail 'expected mipsel_24kc'
+elif command -v apk >/dev/null; then
+    [ "$(apk --print-arch)" = mipsel_24kc ] || fail 'expected mipsel_24kc'
+else
+    fail 'cannot verify package architecture'
+fi
+[ -x /lib/ld-musl-mipsel-sf.so.1 ] || fail 'missing mipsel soft-float musl loader'
+[ -r /lib/libgcc_s.so.1 ] || [ -r /usr/lib/libgcc_s.so.1 ] || fail 'missing libgcc'
+command -v iptables >/dev/null || fail 'missing iptables'
+version=$(iptables -V)
+echo "$version"
+if command -v fw4 >/dev/null; then
+    case "$version" in *nf_tables*) ;; *) fail 'fw4 needs iptables-nft';; esac
+fi
+iptables -w 5 -t nat -S PREROUTING >/dev/null || fail 'cannot read IPv4 nat PREROUTING'
+iptables -m addrtype -h 2>&1 | grep -q -- '--dst-type' || fail 'missing addrtype'
+iptables -t nat -j REDIRECT -h 2>&1 | grep -q -- '--to-ports' || fail 'missing REDIRECT'
+grep -E 'MemTotal|MemAvailable' /proc/meminfo
+df -k / /tmp
+if [ -n "${2:-}" ]; then
+    "$2" --version || fail 'binary cannot execute'
+fi
+echo "PASS prerequisites for $lan only. No traffic test performed."
