@@ -19,7 +19,7 @@ pub use crate::target::{Target,normalize_domain};
 #[derive(Default)]
 struct SuffixTrieNode {
     children: HashMap<String, SuffixTrieNode>,
-    target: Option<String>,
+    target: Option<(String,usize)>,
 }
 
 #[derive(Default)]
@@ -28,7 +28,7 @@ struct SuffixTrie {
 }
 
 impl SuffixTrie {
-    fn insert(&mut self, domain: &str, target: String) {
+    fn insert(&mut self, domain: &str, target: (String,usize)) {
         let mut node = &mut self.root;
         for label in domain.rsplit('.') {
             node = node.children.entry(label.to_owned()).or_default();
@@ -39,14 +39,14 @@ impl SuffixTrie {
         }
     }
 
-    fn find(&self, host: &str) -> Option<&str> {
+    fn find(&self, host: &str) -> Option<&(String,usize)> {
         let mut node = &self.root;
-        let mut matched: Option<&str> = None;
+        let mut matched: Option<&(String,usize)> = None;
         for label in host.rsplit('.') {
             match node.children.get(label) {
                 Some(child) => {
                     node = child;
-                    if let Some(t) = node.target.as_deref() {
+                    if let Some(t) = node.target.as_ref() && matched.is_none_or(|old| t.1 < old.1) {
                         matched = Some(t);
                     }
                 }
@@ -63,7 +63,7 @@ use predicate::Predicate;
 
 enum RuleStage {
     Condition(Predicate,String),
-    DomainExact(HashMap<String, String>),
+    DomainExact(HashMap<String, (String,usize)>),
     DomainSuffix(SuffixTrie),
     DomainKeyword { keyword: String, target: String },
     DomainRegex { pattern: Regex, target: String },
@@ -82,7 +82,7 @@ pub struct RuleSummary {
 
 pub struct Router {
     stages: Vec<RuleStage>,
-    records: Vec<Value>,
+    records: Vec<(RuleSummary,Option<Box<(String,String)>>)>,
     indices: Vec<usize>,
     default_target: String,
     global_target: String,
@@ -133,14 +133,14 @@ impl Router {
         let mut records = Vec::new();
         let mut indices = Vec::new();
         for (index, raw) in raw_rules.into_iter().enumerate() {
-            let first_summary = summaries.len();
+            let first_summary = 0;
             let before = warnings.len();
             let line = match &raw {
                 RawRule::Mihomo(s) => s.clone(),
                 RawRule::Structured{kind,value,target,..} => format!("{kind},{value},{target}"),
             };
             let kind = line.split(',').next().unwrap_or("").trim().to_ascii_uppercase();
-            let mut compiled = Vec::new();
+            summaries.clear();
             if matches!(kind.as_str(),"GEOSITE"|"AND"|"OR"|"NOT"|"NETWORK") {
                 let result = line.rsplit_once(',').ok_or_else(||"missing target".to_owned()).and_then(|(expr,name)|{
                     if name.trim().is_empty(){return Err("empty target".into())}
@@ -149,25 +149,17 @@ impl Router {
                 match result {
                     Ok((p,name,expr))=>{
                         summaries.push(RuleSummary{rule_type:kind.clone(),payload:expr.split_once(',').unwrap().1.to_owned(),proxy:name.clone()});
-                        compiled.push(RuleStage::Condition(p,name));
+                        stages.push(RuleStage::Condition(p,name));
                     }
                     Err(reason)=>warnings.push(format!("rule #{} {kind}: {reason}",index+1))
                 }
             } else {
-                compile_raw_rule(raw,None,rule_sets,&mut compiled,&mut summaries,&mut warnings,strict_routing);
+                compile_raw_rule(raw,(None,index+1),rule_sets,&mut stages,&mut summaries,&mut warnings,strict_routing);
             }
-            let reason = if compiled.is_empty(){
+            let reason = if summaries.is_empty(){
                 Some(warnings.get(before).cloned().unwrap_or_else(||format!("{kind}: no usable matches")))
             }else{None};
-            let summary=summaries.get(first_summary);
-            records.push(json!({
-                "index":index+1, "raw":line, "active":reason.is_none(), "reason":reason,
-                "type":summary.map_or(kind.as_str(),|s|s.rule_type.as_str()),
-                "payload":summary.map_or("",|s|s.payload.as_str()),
-                "proxy":summary.map_or("",|s|s.proxy.as_str())
-            }));
-            indices.resize(stages.len()+compiled.len(),index+1);
-            stages.extend(compiled);
+            indices.resize(stages.len(),index+1);
             if strict_routing {
                 if let Some(warning) = warnings.first() {
                     return Err(strict_policy_error(format!("rule #{}: {warning}", index + 1)));
@@ -176,6 +168,8 @@ impl Router {
                     validate_target(&summary.proxy)?;
                 }
             }
+            let summary=summaries.pop().unwrap_or(RuleSummary{rule_type:kind,payload:String::new(),proxy:String::new()});
+            records.push((summary,reason.map(|r|Box::new((line,r)))));
         }
         if strict_routing && geoip.loaded_path().is_none()
             && stages.iter().any(|stage| matches!(stage, RuleStage::GeoIp { .. }))
@@ -217,14 +211,20 @@ impl Router {
     pub fn snapshot_rules(&self) -> Value {
         let mut reasons=std::collections::BTreeMap::new();
         let mut inactive=0;
-        for row in &self.records {
-            if let Some(reason)=row["reason"].as_str(){
+        let mut rows=Vec::with_capacity(self.records.len());
+        for (index,(s,detail)) in self.records.iter().enumerate() {
+            let mut row=json!({"index":index+1,"type":s.rule_type,"payload":s.payload,"proxy":s.proxy,"active":detail.is_none()});
+            if let Some((line,reason))=detail.as_deref(){
+                row["raw"]=json!(line);
+                row["reason"]=json!(reason);
+                let reason=reason.as_str();
                 inactive+=1;
                 let group=if reason.contains("缺少 geosite.dat"){"缺少 geosite.dat 或分类"}else if reason.contains("缺少 Country.mmdb"){"缺少 Country.mmdb"}else{reason};
                 *reasons.entry(group).or_insert(0usize)+=1;
             }
+            rows.push(row);
         }
-        json!({"rules":self.records,"total":self.records.len(),"active":self.records.len()-inactive,"inactive":inactive,"reasons":reasons})
+        json!({"rules":rows,"total":self.records.len(),"active":self.records.len()-inactive,"inactive":inactive,"reasons":reasons})
     }
 
     pub async fn diagnose(&self,target:&Target,udp:bool)->Value {
@@ -291,15 +291,17 @@ impl Router {
                 }
                 RuleStage::DomainExact(map) => {
                     if let Some(h) = host
-                        && let Some(t) = map.get(h)
+                        && let Some((t,n)) = map.get(h)
                     {
+                        *index=*n;
                         return (t.clone(), effective_target, cached_ips);
                     }
                 }
                 RuleStage::DomainSuffix(trie) => {
                     if let Some(h) = host
-                        && let Some(t) = trie.find(h)
+                        && let Some((t,n)) = trie.find(h)
                     {
+                        *index=*n;
                         return (t.to_owned(), effective_target, cached_ips);
                     }
                 }
@@ -406,7 +408,7 @@ impl Router {
 
 fn compile_raw_rule(
     raw: RawRule,
-    override_target: Option<&str>,
+    (override_target,rule_no): (Option<&str>,usize),
     rule_sets: &HashMap<String, Vec<RawRule>>,
     stages: &mut Vec<RuleStage>,
     summaries: &mut Vec<RuleSummary>,
@@ -490,21 +492,25 @@ fn compile_raw_rule(
                     payload: value.clone(),
                     proxy: target.clone(),
                 });
+                let mut usable=false;
                 for pr in provider_rules {
+                    let mut expanded=Vec::new();
                     compile_raw_rule(
                         pr.clone(),
-                        Some(&target),
+                        (Some(&target),rule_no),
                         rule_sets,
                         stages,
-                        &mut Vec::new(), // Don't bloat /rules summary with 50k expanded lines
+                        &mut expanded,
                         warnings,
                         strict,
                     );
+                    usable |= !expanded.is_empty();
                     if strict && let Some(warning) = warnings.last_mut() {
                         *warning = format!("rule-provider `{value}`: {warning}");
                         return;
                     }
                 }
+                if !usable { summaries.pop(); }
             } else {
                 warnings.push(format!("rule references unknown rule-provider `{value}`"));
             }
@@ -517,10 +523,10 @@ fn compile_raw_rule(
                     proxy: target.clone(),
                 });
                 if let Some(RuleStage::DomainExact(map)) = stages.last_mut() {
-                    map.entry(norm).or_insert(target);
+                    map.entry(norm).or_insert((target,rule_no));
                 } else {
                     let mut map = HashMap::new();
-                    map.insert(norm, target);
+                    map.insert(norm, (target,rule_no));
                     stages.push(RuleStage::DomainExact(map));
                 }
             } else {
@@ -535,10 +541,10 @@ fn compile_raw_rule(
                     proxy: target.clone(),
                 });
                 if let Some(RuleStage::DomainSuffix(trie)) = stages.last_mut() {
-                    trie.insert(&norm, target);
+                    trie.insert(&norm, (target,rule_no));
                 } else {
                     let mut trie = SuffixTrie::default();
-                    trie.insert(&norm, target);
+                    trie.insert(&norm, (target,rule_no));
                     stages.push(RuleStage::DomainSuffix(trie));
                 }
             } else {
@@ -645,6 +651,25 @@ mod tests {
     use super::*;
     use crate::config::DnsConfig;
     use crate::dns::DnsResolver;
+
+    #[tokio::test]
+    async fn merged_first_match() {
+        let dns=Arc::new(DnsResolver::new(&DnsConfig::default()));
+        let out=Arc::new(OutboundManager::new(vec![],&HashMap::new(),vec![],dns,vec![]));
+        for reverse in [false,true] {
+            let mut rules:Vec<_>=(0..1000).map(|i|RawRule::Mihomo(format!("DOMAIN-SUFFIX,h{i}.test,DIRECT"))).collect();
+            let mut pair=["DOMAIN-SUFFIX,corp.test,DIRECT","DOMAIN-SUFFIX,sub.corp.test,PROXY"];
+            if reverse {pair.reverse()}
+            rules.extend(pair.into_iter().chain(["DOMAIN,x.net,DIRECT","DOMAIN,y.net,PROXY","DOMAIN,y.net,DIRECT"]).map(|s|RawRule::Mihomo(s.into())));
+            let r=Router::new(rules,&HashMap::new(),"DIRECT".into(),"DIRECT".into(),RouteMode::Rule,out.clone(),Arc::new(GeoIpDb::load(None,None)),false,Sites::default()).unwrap();
+            assert!(r.stages.len()<50);
+            for (host,n,name) in [("a.sub.corp.test",1001,if reverse{"PROXY"}else{"DIRECT"}),("y.net",1004,"PROXY"),("h777.test",778,"DIRECT")] {
+                let result=r.diagnose(&Target::new(host,443).unwrap(),false).await;
+                assert_eq!(result["index"],n);
+                assert_eq!(result["target"],name);
+            }
+        }
+    }
 
     #[tokio::test]
     async fn geosite_and_nested_rules() {
