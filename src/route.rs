@@ -532,7 +532,7 @@ fn compile_raw_rule(
                     stages.push(RuleStage::DomainExact(map));
                 }
             } else {
-                warnings.push(format!("invalid DOMAIN rule value `{value}`"));
+                warnings.push(format!("invalid DOMAIN rule value `{value}` (IDN requires Punycode)"));
             }
         }
         "DOMAIN-SUFFIX" => {
@@ -550,7 +550,7 @@ fn compile_raw_rule(
                     stages.push(RuleStage::DomainSuffix(trie));
                 }
             } else {
-                warnings.push(format!("invalid DOMAIN-SUFFIX rule value `{value}`"));
+                warnings.push(format!("invalid DOMAIN-SUFFIX rule value `{value}` (IDN requires Punycode)"));
             }
         }
         "DOMAIN-KEYWORD" => {

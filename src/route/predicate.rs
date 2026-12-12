@@ -222,7 +222,7 @@ impl Predicate {
             }
             "DOMAIN" | "DOMAIN-SUFFIX" => normalize_domain(v)
                 .map(|s| Self::Domain(s, key == "DOMAIN-SUFFIX"))
-                .ok_or("invalid domain".into()),
+                .ok_or("invalid domain (IDN requires Punycode)".into()),
             "DOMAIN-KEYWORD" => Ok(Self::Keyword(v.to_ascii_lowercase())),
             "DOMAIN-REGEX" => RegexBuilder::new(v)
                 .size_limit(1 << 20)
