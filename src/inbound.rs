@@ -372,7 +372,7 @@ async fn handle_socks5_udp(
         "[::]:0"
     };
     let upstream_udp = UdpSocket::bind(remote_bind).await?;
-    crate::egress::bind(&upstream_udp,remote_bind.parse().unwrap())?;
+    crate::egress::bind(&upstream_udp,remote_bind.parse().map_err(io::Error::other)?)?;
 
     let mut tcp_buf = [0u8; 16];
     let mut c_buf = vec![0u8; 65535];

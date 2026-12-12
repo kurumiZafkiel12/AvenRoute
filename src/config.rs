@@ -560,7 +560,7 @@ fn looks_like_yaml(content: &str) -> bool {
         }
         if let Some(colon) = trimmed.find(':') {
             let eq = trimmed.find('=');
-            if eq.is_none() || colon < eq.unwrap() {
+            if eq.is_none_or(|eq| colon < eq) {
                 return true;
             }
         }
@@ -981,7 +981,7 @@ fn parse_singbox_json(content: &str) -> io::Result<AppConfig> {
                         None
                     };
                     let xhttp_opts = if matches!(net_type.as_deref(), Some("xhttp" | "splithttp")) {
-                        Some(serde_json::from_value::<XHttpOpts>(transport.unwrap().clone())
+                        Some(serde_json::from_value::<XHttpOpts>(transport.ok_or(io::ErrorKind::InvalidInput)?.clone())
                             .map_err(io::Error::other)?)
                     } else {
                         None

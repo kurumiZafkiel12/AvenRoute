@@ -231,8 +231,8 @@ impl WgHandshakeState {
                 "invalid WireGuard Handshake Response",
             ));
         }
-        let peer_index = u32::from_le_bytes(resp[4..8].try_into().unwrap());
-        let receiver_index = u32::from_le_bytes(resp[8..12].try_into().unwrap());
+        let peer_index = u32::from_le_bytes(resp.get(4..8).and_then(|b| b.try_into().ok()).ok_or(io::ErrorKind::UnexpectedEof)?);
+        let receiver_index = u32::from_le_bytes(resp.get(8..12).and_then(|b| b.try_into().ok()).ok_or(io::ErrorKind::UnexpectedEof)?);
         if receiver_index != self.sender_index {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -302,7 +302,7 @@ impl WgTransportSession {
                 "invalid WireGuard transport packet",
             ));
         }
-        let counter = u64::from_le_bytes(pkt[8..16].try_into().unwrap());
+        let counter = u64::from_le_bytes(pkt.get(8..16).and_then(|b| b.try_into().ok()).ok_or(io::ErrorKind::UnexpectedEof)?);
         aead_open(&self.recv_key, counter, b"", &pkt[16..])
     }
 }
