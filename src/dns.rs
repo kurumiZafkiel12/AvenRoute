@@ -18,6 +18,8 @@ use crate::outbound::tls::build_rustls_client_config;
 use crate::route::Router;
 
 pub(crate) mod domain_set;
+#[cfg(windows)]
+mod bound;
 mod transport;
 use domain_set::{DomainSet, GeoSite};
 use transport::{DoqServer, SecureServer, query_doh, query_doq};
@@ -457,6 +459,11 @@ impl DnsResolver {
                     .http_client
                     .as_ref()
                     .ok_or_else(|| io::Error::other("DoH client initialization failed"))?;
+                #[cfg(windows)]
+                let bound=crate::egress::active();
+                #[cfg(windows)]
+                if bound {timed(bound::post(self,url,packet)).await?} else {timed(query_doh(client,url.as_str(),packet)).await?}
+                #[cfg(not(windows))]
                 timed(query_doh(client, url.as_str(), packet)).await?
             }
             Upstream::Dot(server) => {
@@ -597,6 +604,8 @@ impl DnsResolver {
         if !self.system_resolver_fallback {
             return Err(invalid_input("system DNS resolution is disabled"));
         }
+        #[cfg(windows)]
+        if crate::egress::active(){return timeout(DNS_TIMEOUT,crate::egress::resolve(host)).await?}
         let addrs = timeout(DNS_TIMEOUT, lookup_host((host, 0))).await??;
         Ok(addrs.collect())
     }

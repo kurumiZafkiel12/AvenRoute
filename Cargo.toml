@@ -11,7 +11,7 @@ path = "src/main.rs"
 [features]
 default = ["full"]
 openwrt = ["blake3/pure"]
-full = ["tokio/full", "dep:aes", "dep:blake2", "dep:bytes", "dep:crc32fast", "dep:futures-util", "dep:h2", "dep:hmac", "dep:ring", "dep:x509-parser", "dep:http", "dep:httparse", "dep:maxminddb", "dep:quinn", "dep:qpack", "dep:reqwest", "dep:rustls", "dep:serde_json", "dep:sha2", "dep:smoltcp", "dep:tokio-rustls", "dep:tokio-tungstenite", "dep:toml", "dep:uuid", "dep:webpki-roots", "dep:x25519-dalek", "dep:regex", "dep:prost", "dep:wintun"]
+full = ["dep:windows-sys", "dep:hyper", "dep:hyper-util", "dep:http-body-util", "tokio/full", "dep:aes", "dep:blake2", "dep:bytes", "dep:crc32fast", "dep:futures-util", "dep:h2", "dep:hmac", "dep:ring", "dep:x509-parser", "dep:http", "dep:httparse", "dep:maxminddb", "dep:quinn", "dep:qpack", "dep:reqwest", "dep:rustls", "dep:serde_json", "dep:sha2", "dep:smoltcp", "dep:tokio-rustls", "dep:tokio-tungstenite", "dep:toml", "dep:uuid", "dep:webpki-roots", "dep:x25519-dalek", "dep:regex", "dep:prost", "dep:wintun"]
 # Keep the native build toolchain optional for the default rustls build.
 chrome-tls = ["full", "dep:brotli-decompressor", "dep:rama-boring", "dep:rama-boring-tokio", "dep:webpki-root-certs"]
 
@@ -64,6 +64,10 @@ prost = { optional = true, version = "0.14.6", default-features = false, feature
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
+windows-sys = { version="0.61", optional=true, features=["Win32_NetworkManagement_IpHelper","Win32_NetworkManagement_Ndis","Win32_NetworkManagement_Dns","Win32_Networking_WinSock"] }
+hyper = { version="1", optional=true, features=["client","http1"] }
+hyper-util = { version="0.1", optional=true, features=["tokio"] }
+http-body-util = { version="0.1", optional=true }
 wintun = { optional = true, version = "0.5" }
 
 [profile.router]
