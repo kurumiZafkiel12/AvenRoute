@@ -1,4 +1,4 @@
-name: OpenWrt lite
+name: AvenRoute OpenWrt
 on:
   workflow_call:
   workflow_dispatch:
@@ -15,17 +15,18 @@ jobs:
         with:
           components: rust-src
       - uses: Swatinem/rust-cache@v2
-      - name: Test lite and transparent TCP
+      - name: Test AvenRoute and transparent TCP
         run: |
           set -euo pipefail
           sh -n openwrt/usr/libexec/avenroute-lan
           sh -n openwrt/etc/init.d/avenroute
-          flags="--locked --no-default-features --features lite"
+          flags="--locked --no-default-features --features openwrt"
           cargo tree $flags --prefix none > deps
           if grep -E '^(ring|quinn|rustls|reqwest|maxminddb|smoltcp) ' deps; then exit 1; fi
           cargo test $flags
           cargo build $flags
           sudo unshare -n bash tests/redir.sh "$PWD/target/debug/AvenRoute"
+          sudo unshare -n bash tests/openwrt.sh "$PWD/target/debug/AvenRoute"
       - name: Cross build and execute in QEMU
         run: |
           set -euo pipefail
@@ -38,7 +39,7 @@ jobs:
           export STAGING_DIR="$tc"
           export CARGO_TARGET_MIPSEL_UNKNOWN_LINUX_MUSL_LINKER="$tc/bin/mipsel-openwrt-linux-musl-gcc"
           export CARGO_TARGET_MIPSEL_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-C link-self-contained=no -C target-feature=-crt-static -C panic=abort"
-          cargo +nightly build --locked -Zbuild-std=std,panic_abort --no-default-features --features lite --profile router --target mipsel-unknown-linux-musl
+          cargo +nightly build --locked -Zbuild-std=std,panic_abort --no-default-features --features openwrt --profile router --target mipsel-unknown-linux-musl
           bin=openwrt/usr/bin/AvenRoute
           install -Dm755 target/mipsel-unknown-linux-musl/router/AvenRoute "$bin"
           chmod 600 openwrt/etc/avenroute.yaml
@@ -46,7 +47,8 @@ jobs:
           mkdir -p sysroot/lib
           cp -L "$tc"/lib/libc.so sysroot/lib/ld-musl-mipsel-sf.so.1
           cp -L "$tc"/lib/lib*.so* sysroot/lib/ 2>/dev/null || true
-          qemu-mipsel -L sysroot "$bin" --version
+          version=$(awk -F'"' '/^version =/{print $2;exit}' Cargo.toml)
+          qemu-mipsel -L sysroot "$bin" --version | grep -Fx "AvenRoute $version"
           qemu-mipsel -L sysroot "$bin" --firewall openwrt/etc/avenroute.yaml | diff - <(printf '1082\n192.0.2.10\n')
           version=$(awk -F'"' '/^version =/{print $2;exit}' Cargo.toml)
           tar --owner=0 --group=0 -C openwrt -czf "AvenRoute-$version-openwrt-mipsel_24kc.tar.gz" etc usr

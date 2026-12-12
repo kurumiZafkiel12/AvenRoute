@@ -66,7 +66,7 @@ struct Policy {
 fn bad() -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidInput,
-        "invalid lite configuration or request",
+        "invalid OpenWrt configuration or request",
     )
 }
 impl Policy {
@@ -236,7 +236,7 @@ async fn relay(mut s: TcpStream, input: Input, p: &Policy) -> io::Result<()> {
 async fn main() -> io::Result<()> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
     if args == ["--version"] {
-        println!("AvenRoute {} lite", env!("CARGO_PKG_VERSION"));
+        println!("AvenRoute {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
     let [mode, path] = args.as_slice() else {
@@ -245,7 +245,7 @@ async fn main() -> io::Result<()> {
     let cfg: Config = serde_yaml::from_slice(&std::fs::read(path)?).map_err(|e| {
         io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("invalid lite YAML at {:?}", e.location()),
+            format!("invalid OpenWrt YAML at {:?}", e.location()),
         )
     })?;
     let inputs = [
