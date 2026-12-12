@@ -10,7 +10,7 @@ use md5::{Digest as Md5Digest, Md5};
 use rand::RngCore;
 use sha1::Sha1;
 use sha2::Sha224;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::UdpSocket;
 use tokio::time::timeout;
 use uuid::Uuid;
@@ -21,9 +21,12 @@ use crate::outbound::hysteria2::{dial_quic, encode_quic_varint};
 use crate::outbound::reality::connect_reality;
 use crate::outbound::shadowsocks::SsCipher;
 use crate::outbound::socks5::encode_socks_addr;
-use crate::outbound::tls::{BoxStream, connect_tcp, wrap_tls, wrap_ws};
+use crate::outbound::tls::{BoxStream, connect_tcp, wrap_tls};
 use crate::outbound::tuic::encode_tuic_addr;
+use crate::outbound::{vision, vless};
 use crate::route::Target;
+
+use super::{transport::Transport, vmess};
 
 const UDP_PROXY_TIMEOUT: Duration = Duration::from_secs(6);
 
@@ -34,12 +37,23 @@ pub async fn exchange_udp_via_proxy(
     payload: &[u8],
     dns: &DnsResolver,
 ) -> io::Result<Vec<u8>> {
+    super::check_udp_enabled(cfg)?;
+    super::check_dialer_proxy(cfg, true)?;
     let ptype = cfg.proxy_type.trim().to_ascii_lowercase();
     match ptype.as_str() {
         "ss" | "shadowsocks" => {
             let cipher = SsCipher::parse(cfg.cipher.as_deref().unwrap_or("aes-256-gcm"))?;
             let password = cfg.password.as_deref().unwrap_or_default();
-            exchange_ss_udp(&cfg.server, cfg.port, cipher, password, target, payload, dns).await
+            exchange_ss_udp(
+                &cfg.server,
+                cfg.port,
+                cipher,
+                password,
+                target,
+                payload,
+                dns,
+            )
+            .await
         }
         "socks5" | "socks" => {
             exchange_socks5_udp(
@@ -62,6 +76,9 @@ pub async fn exchange_udp_via_proxy(
                 io::Error::new(io::ErrorKind::InvalidInput, "VLESS UDP missing uuid")
             })?;
             exchange_vless_udp(cfg, uuid, target, payload, dns).await
+        }
+        "vmess" => {
+            timeout(UDP_PROXY_TIMEOUT, vmess::exchange_udp(cfg, target, payload, dns)).await?
         }
         "hysteria2" | "hy2" => {
             let password = cfg.password.as_deref().unwrap_or_default();
@@ -137,7 +154,7 @@ pub fn seal_ss_udp_packet(
                 .encrypt_in_place((&nonce).into(), b"", &mut plain)
         }
     }
-    .map_err(|_| io::Error::new(io::ErrorKind::Other, "SS UDP encrypt failed"))?;
+    .map_err(|_| io::Error::other("SS UDP encrypt failed"))?;
 
     let mut pkt = Vec::with_capacity(salt.len() + plain.len());
     pkt.extend_from_slice(&salt);
@@ -145,14 +162,13 @@ pub fn seal_ss_udp_packet(
     Ok(pkt)
 }
 
-pub fn open_ss_udp_packet(
-    cipher: SsCipher,
-    password: &str,
-    packet: &[u8],
-) -> io::Result<Vec<u8>> {
+pub fn open_ss_udp_packet(cipher: SsCipher, password: &str, packet: &[u8]) -> io::Result<Vec<u8>> {
     let key_len = cipher_key_len(cipher);
     if packet.len() < key_len + 16 + 7 {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "SS UDP packet too short"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "SS UDP packet too short",
+        ));
     }
     let master = evp_key(password.as_bytes(), key_len);
     let salt = &packet[..key_len];
@@ -183,21 +199,35 @@ pub fn open_ss_udp_packet(
 
 fn socks_addr_len(buf: &[u8]) -> io::Result<usize> {
     if buf.is_empty() {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "empty socks addr"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "empty socks addr",
+        ));
     }
     let len = match buf[0] {
         1 => 1 + 4 + 2,
         3 => {
             if buf.len() < 2 {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, "truncated domain addr"));
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "truncated domain addr",
+                ));
             }
             1 + 1 + usize::from(buf[1]) + 2
         }
         4 => 1 + 16 + 2,
-        _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "unknown socks atyp")),
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unknown socks atyp",
+            ));
+        }
     };
     if buf.len() < len {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "truncated socks addr"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "truncated socks addr",
+        ));
     }
     Ok(len)
 }
@@ -215,8 +245,13 @@ async fn exchange_ss_udp(
     let remote = *addrs
         .first()
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no SS server address"))?;
-    let bind = if remote.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" };
+    let bind = if remote.is_ipv4() {
+        "0.0.0.0:0"
+    } else {
+        "[::]:0"
+    };
     let sock = UdpSocket::bind(bind).await?;
+    crate::egress::bind(&sock,remote)?;
     sock.connect(remote).await?;
 
     let pkt = seal_ss_udp_packet(cipher, password, target, payload)?;
@@ -268,10 +303,16 @@ async fn exchange_socks5_udp(
         let mut ar = [0u8; 2];
         ctrl.read_exact(&mut ar).await?;
         if ar[1] != 0 {
-            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "SOCKS5 auth failed"));
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "SOCKS5 auth failed",
+            ));
         }
     } else if g[1] != 0 {
-        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "SOCKS5 auth rejected"));
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "SOCKS5 auth rejected",
+        ));
     }
 
     // Request UDP ASSOCIATE (CMD = 3)
@@ -289,21 +330,39 @@ async fn exchange_socks5_udp(
             let mut b = [0u8; 4];
             ctrl.read_exact(&mut b).await?;
             let ip = Ipv4Addr::from(b);
-            if ip.is_unspecified() { server_ip } else { IpAddr::V4(ip) }
+            if ip.is_unspecified() {
+                server_ip
+            } else {
+                IpAddr::V4(ip)
+            }
         }
         4 => {
             let mut b = [0u8; 16];
             ctrl.read_exact(&mut b).await?;
             let ip = Ipv6Addr::from(b);
-            if ip.is_unspecified() { server_ip } else { IpAddr::V6(ip) }
+            if ip.is_unspecified() {
+                server_ip
+            } else {
+                IpAddr::V6(ip)
+            }
         }
-        _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid UDP relay atyp")),
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid UDP relay atyp",
+            ));
+        }
     };
     let relay_port = ctrl.read_u16().await?;
     let relay_addr = SocketAddr::new(relay_ip, relay_port);
 
-    let bind = if relay_addr.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" };
+    let bind = if relay_addr.is_ipv4() {
+        "0.0.0.0:0"
+    } else {
+        "[::]:0"
+    };
     let udp = UdpSocket::bind(bind).await?;
+    crate::egress::bind(&udp,relay_addr)?;
     udp.connect(relay_addr).await?;
 
     let mut pkt = Vec::with_capacity(32 + payload.len());
@@ -319,7 +378,10 @@ async fn exchange_socks5_udp(
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "SOCKS5 UDP recv timeout"))??;
     if n < 4 {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "short SOCKS5 UDP reply"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "short SOCKS5 UDP reply",
+        ));
     }
     let addr_len = socks_addr_len(&resp[3..n])?;
     Ok(resp[3 + addr_len..n].to_vec())
@@ -334,16 +396,12 @@ async fn exchange_trojan_udp(
     payload: &[u8],
     dns: &DnsResolver,
 ) -> io::Result<Vec<u8>> {
+    let transport = Transport::from_proxy(cfg)?;
+    let alpn = transport.alpn(&cfg.alpn)?;
     let tcp = connect_tcp(&cfg.server, cfg.port, dns).await?;
     let sni = cfg.sni.as_deref().unwrap_or(&cfg.server);
-    let mut stream: BoxStream =
-        wrap_tls(Box::new(tcp), sni, cfg.skip_cert_verify, &cfg.alpn).await?;
-    if cfg.network.as_deref().is_some_and(|n| n.eq_ignore_ascii_case("ws")) {
-        let path = cfg.ws_opts.as_ref().and_then(|w| w.path.as_deref()).unwrap_or("/");
-        let empty = std::collections::HashMap::new();
-        let headers = cfg.ws_opts.as_ref().map(|w| &w.headers).unwrap_or(&empty);
-        stream = wrap_ws(stream, sni, path, headers).await?;
-    }
+    let base = wrap_tls(Box::new(tcp), sni, cfg.skip_cert_verify, &alpn).await?;
+    let mut stream = transport.wrap(base, sni).await?;
 
     let digest = Sha224::digest(password.as_bytes());
     let mut hex = String::with_capacity(56);
@@ -384,7 +442,12 @@ async fn exchange_trojan_udp(
             let mut skip = [0u8; 18];
             stream.read_exact(&mut skip).await?;
         }
-        _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid Trojan UDP atyp")),
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid Trojan UDP atyp",
+            ));
+        }
     }
     let resp_len = usize::from(stream.read_u16().await?);
     let mut crlf = [0u8; 2];
@@ -403,8 +466,42 @@ async fn exchange_vless_udp(
     payload: &[u8],
     dns: &DnsResolver,
 ) -> io::Result<Vec<u8>> {
-    let uuid = Uuid::parse_str(uuid_str.trim())
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("invalid VLESS UUID: {e}")))?;
+    let uuid = Uuid::parse_str(uuid_str.trim()).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid VLESS UUID: {e}"),
+        )
+    })?;
+    let transport = Transport::from_proxy(cfg)?;
+    match cfg.flow.as_deref().map(str::trim).unwrap_or_default() {
+        "" => {}
+        vision::FLOW
+            if matches!(transport, Transport::Tcp)
+                && cfg
+                    .reality_opts
+                    .as_ref()
+                    .and_then(|r| r.public_key.as_deref())
+                    .is_some() =>
+        {
+            let frame = encode_xudp_request(target, payload)?;
+            return timeout(UDP_PROXY_TIMEOUT, async {
+                let tcp = connect_tcp(&cfg.server, cfg.port, dns).await?;
+                let mut stream = vless::connect_vision_mux(Box::new(tcp), cfg, uuid).await?;
+                stream.write_all(&frame).await?;
+                stream.flush().await?;
+                read_xudp_reply(&mut stream).await
+            })
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "VLESS Vision UDP timeout"))?;
+        }
+        flow => {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!("unsupported VLESS UDP flow `{flow}` for this transport"),
+            ));
+        }
+    }
+    let alpn = transport.alpn(&cfg.alpn)?;
     let tcp = connect_tcp(&cfg.server, cfg.port, dns).await?;
     let mut stream: BoxStream = Box::new(tcp);
     let sni = cfg.sni.as_deref().unwrap_or(&cfg.server);
@@ -412,10 +509,12 @@ async fn exchange_vless_udp(
     if let Some(ropts) = &cfg.reality_opts
         && let Some(pbk) = ropts.public_key.as_deref()
     {
-        stream = connect_reality(stream, sni, pbk, ropts.short_id.as_deref(), &cfg.alpn).await?;
+        stream = connect_reality(stream, sni, pbk, ropts.short_id.as_deref(), &alpn, cfg.client_fingerprint.as_deref()).await?;
     } else if cfg.tls.unwrap_or(false) {
-        stream = wrap_tls(stream, sni, cfg.skip_cert_verify, &cfg.alpn).await?;
+        stream = wrap_tls(stream, sni, cfg.skip_cert_verify, &alpn).await?;
     }
+
+    let mut stream = transport.wrap(stream, sni).await?;
 
     let mut req = Vec::with_capacity(64 + payload.len());
     req.push(0x00);
@@ -459,9 +558,80 @@ async fn exchange_vless_udp(
     Ok(out)
 }
 
+// Xray's Vision inbound rejects the VLESS UDP command. Carry one datagram
+// in an XUDP New frame on a fresh Mux connection (session ID zero).
+fn encode_xudp_request(target: &Target, payload: &[u8]) -> io::Result<Vec<u8>> {
+    let len = u16::try_from(payload.len()).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "XUDP payload exceeds 65535 bytes",
+        )
+    })?;
+    let mut frame = vec![0, 0, 0, 0, 1, 1, 2]; // length, session, New, Data, UDP
+    vless::encode_target(&mut frame, target)?;
+    let metadata_len = (frame.len() - 2) as u16;
+    frame[..2].copy_from_slice(&metadata_len.to_be_bytes());
+    frame.extend_from_slice(&len.to_be_bytes());
+    frame.extend_from_slice(payload);
+    Ok(frame)
+}
+
+async fn read_xudp_reply(stream: &mut (impl AsyncRead + Unpin)) -> io::Result<Vec<u8>> {
+    let mut metadata = [0; 512]; // Xray's Mux metadata limit.
+    loop {
+        let len = usize::from(stream.read_u16().await?);
+        if !(4..=metadata.len()).contains(&len) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid XUDP metadata length",
+            ));
+        }
+        stream.read_exact(&mut metadata[..len]).await?;
+        let [id_hi, id_lo, status, options] = metadata[..4].try_into().unwrap();
+        if [id_hi, id_lo] != [0, 0] || options & !0x03 != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid XUDP reply metadata",
+            ));
+        }
+        if options & 0x02 != 0 {
+            return Err(io::Error::other("XUDP peer reported a session error"));
+        }
+        match status {
+            2 | 4 => {} // Keep or KeepAlive
+            3 => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "XUDP session ended before a reply",
+                ));
+            }
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid XUDP reply status",
+                ));
+            }
+        }
+        // The metadata may include a source address; this API returns only the payload.
+        if options & 0x01 != 0 {
+            let len = usize::from(stream.read_u16().await?);
+            let mut payload = vec![0; len];
+            stream.read_exact(&mut payload).await?;
+            if status == 2 {
+                return Ok(payload);
+            }
+        }
+    }
+}
+
 // --- Hysteria2 UDP Datagram ---
 
-pub fn build_hysteria2_udp_datagram(session_id: u32, pkt_id: u16, target: &Target, payload: &[u8]) -> Vec<u8> {
+pub fn build_hysteria2_udp_datagram(
+    session_id: u32,
+    pkt_id: u16,
+    target: &Target,
+    payload: &[u8],
+) -> Vec<u8> {
     let authority = target.authority();
     let mut out = Vec::with_capacity(16 + authority.len() + payload.len());
     out.extend_from_slice(&session_id.to_be_bytes());
@@ -500,12 +670,12 @@ async fn exchange_hysteria2_udp(
     let mut ctrl = conn
         .open_uni()
         .await
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
+        .map_err(io::Error::other)?;
     ctrl.write_all(&[0x00, 0x04, 0x00]).await?;
     let (mut auth_s, mut auth_r) = conn
         .open_bi()
         .await
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
+        .map_err(io::Error::other)?;
     let mut qpack = vec![0x00, 0x00, 0xD4, 0xD7, 0x50, 8];
     qpack.extend_from_slice(b"hysteria");
     qpack.extend_from_slice(&[0x51, 5]);
@@ -525,19 +695,25 @@ async fn exchange_hysteria2_udp(
 
     let dgram = build_hysteria2_udp_datagram(1, 1, target, payload);
     conn.send_datagram(dgram.into())
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("Hy2 datagram send: {e}")))?;
+        .map_err(|e| io::Error::other(format!("Hy2 datagram send: {e}")))?;
 
     let resp = timeout(UDP_PROXY_TIMEOUT, conn.read_datagram())
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "Hy2 UDP recv timeout"))?
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
+        .map_err(io::Error::other)?;
     if resp.len() < 9 {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "short Hy2 UDP datagram"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "short Hy2 UDP datagram",
+        ));
     }
     let (addr_len, vlen) = decode_quic_varint_slice(&resp[8..])?;
     let start = 8 + vlen + (addr_len as usize);
     if start > resp.len() {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "truncated Hy2 UDP datagram"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "truncated Hy2 UDP datagram",
+        ));
     }
     Ok(resp[start..].to_vec())
 }
@@ -549,7 +725,10 @@ fn decode_quic_varint_slice(buf: &[u8]) -> io::Result<(u64, usize)> {
     let tag = buf[0] >> 6;
     let len = 1usize << tag;
     if buf.len() < len {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "truncated varint"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "truncated varint",
+        ));
     }
     let mut val = u64::from(buf[0] & 0x3F);
     for &b in &buf[1..len] {
@@ -568,8 +747,12 @@ async fn exchange_tuic_udp(
     payload: &[u8],
     dns: &DnsResolver,
 ) -> io::Result<Vec<u8>> {
-    let uuid = Uuid::parse_str(uuid_str.trim())
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("invalid TUIC UUID: {e}")))?;
+    let uuid = Uuid::parse_str(uuid_str.trim()).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid TUIC UUID: {e}"),
+        )
+    })?;
     let alpn = if cfg.alpn.is_empty() {
         vec!["h3".to_owned()]
     } else {
@@ -587,11 +770,11 @@ async fn exchange_tuic_udp(
 
     let mut token = [0u8; 32];
     conn.export_keying_material(&mut token, uuid.as_bytes(), password.as_bytes())
-        .map_err(|_| io::Error::new(io::ErrorKind::Other, "TUIC exporter failed"))?;
+        .map_err(|_| io::Error::other("TUIC exporter failed"))?;
     let mut auth_s = conn
         .open_uni()
         .await
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
+        .map_err(io::Error::other)?;
     let mut auth = Vec::with_capacity(50);
     auth.extend_from_slice(&[0x05, 0x00]);
     auth.extend_from_slice(uuid.as_bytes());
@@ -610,18 +793,24 @@ async fn exchange_tuic_udp(
     dgram.extend_from_slice(payload);
 
     conn.send_datagram(dgram.into())
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("TUIC datagram send: {e}")))?;
+        .map_err(|e| io::Error::other(format!("TUIC datagram send: {e}")))?;
 
     let resp = timeout(UDP_PROXY_TIMEOUT, conn.read_datagram())
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "TUIC UDP recv timeout"))?
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
+        .map_err(io::Error::other)?;
     if resp.len() < 12 {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "short TUIC UDP datagram"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "short TUIC UDP datagram",
+        ));
     }
     let size = usize::from(u16::from_be_bytes([resp[8], resp[9]]));
     if resp.len() < size {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "truncated TUIC UDP payload"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "truncated TUIC UDP payload",
+        ));
     }
     Ok(resp[resp.len() - size..].to_vec())
 }
@@ -629,6 +818,33 @@ async fn exchange_tuic_udp(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn vision_proxy(port: u16, public_key: &str) -> ProxyConfig {
+        serde_yaml::from_str(&format!(
+            "name: vision\ntype: vless\nserver: 127.0.0.1\nport: {port}\n\
+             uuid: 00000000-0000-4000-8000-000000000001\nflow: xtls-rprx-vision\n\
+             network: tcp\nsni: localhost\nreality-opts:\n  public-key: {public_key}\n\
+             \x20 short-id: abcd\n"
+        ))
+        .unwrap()
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a local Xray Vision REALITY inbound and UDP echo server"]
+    async fn vision_udp_xray_loopback() {
+        let proxy_port = std::env::var("XRAY_PORT").unwrap().parse().unwrap();
+        let echo_port = std::env::var("ECHO_PORT").unwrap().parse().unwrap();
+        let cfg = vision_proxy(proxy_port, &std::env::var("XRAY_PUBLIC_KEY").unwrap());
+        let dns = DnsResolver::new(&crate::config::DnsConfig::default());
+        for (host, size) in [("127.0.0.1", 64), ("localhost", 4500)] {
+            let target = Target::new(host, echo_port).unwrap();
+            let payload: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
+            let reply = exchange_udp_via_proxy(&cfg, &target, &payload, &dns)
+                .await
+                .unwrap();
+            assert_eq!(reply, payload);
+        }
+    }
 
     #[test]
     fn shadowsocks_aead_udp_roundtrip() {

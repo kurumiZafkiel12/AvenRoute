@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::Path;
@@ -50,18 +50,24 @@ pub struct TunConfig {
     pub stack: Option<String>,
     #[serde(default, rename = "auto-route")]
     pub auto_route: bool,
+    #[serde(default, rename = "route-address")]
+    pub route_addresses: Vec<IpNet>,
     #[serde(default)]
     pub mtu: Option<u16>,
     #[serde(default, rename = "dns-hijack")]
     pub dns_hijack: Vec<String>,
+    #[serde(default, rename = "sniff-tcp")]
+    pub sniff_tcp: bool,
 }
 
 #[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct AppConfig {
     pub source_format: String,
+    pub strict_routing: bool,
     pub socks5: Option<SocketAddr>,
     pub http_connect: Option<SocketAddr>,
+    pub redir: Option<SocketAddr>,
     pub mixed: Option<SocketAddr>,
     pub allow_lan: bool,
     pub mode: RouteMode,
@@ -95,25 +101,50 @@ pub enum RawRule {
     Mihomo(String),
 }
 
-#[allow(dead_code)]
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum DnsPolicyServers {
+    One(String),
+    Many(Vec<String>),
+}
+
+impl DnsPolicyServers {
+    pub fn as_slice(&self) -> &[String] {
+        match self {
+            Self::One(server) => std::slice::from_ref(server),
+            Self::Many(servers) => servers,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Default)]
 pub struct DnsConfig {
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub enable: bool,
     #[serde(default)]
     pub listen: Option<String>,
-    #[serde(default, rename = "enhanced-mode")]
+    #[serde(default, rename = "system-resolver-fallback", alias = "system_resolver_fallback")]
+    pub system_resolver_fallback: Option<bool>,
+    #[serde(default, rename = "enhanced-mode", alias = "enhanced_mode")]
     pub enhanced_mode: Option<String>,
-    #[serde(default, rename = "fake-ip-range")]
+    #[serde(default, rename = "fake-ip-range", alias = "fake_ip_range")]
     pub fake_ip_range: Option<String>,
-    #[serde(default, rename = "fake-ip-filter", deserialize_with = "deserialize_null_default")]
+    #[serde(default, rename = "fake-ip-filter", alias = "fake_ip_filter", deserialize_with = "deserialize_null_default")]
     pub fake_ip_filter: Vec<String>,
-    #[serde(default, rename = "default-nameserver", deserialize_with = "deserialize_null_default")]
+    #[serde(default, rename = "default-nameserver", alias = "default_nameserver", deserialize_with = "deserialize_null_default")]
     pub default_nameserver: Vec<String>,
+    #[serde(default, rename = "proxy-server-nameserver", deserialize_with = "deserialize_null_default")]
+    pub proxy_server_nameserver: Vec<String>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub nameserver: Vec<String>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub fallback: Vec<String>,
+    #[serde(default, rename = "nameserver-policy", deserialize_with = "deserialize_null_default")]
+    pub nameserver_policy: BTreeMap<String, DnsPolicyServers>,
+    #[serde(default, flatten)]
+    pub extra: BTreeMap<String,serde_yaml::Value>,
+    #[serde(default, rename = "geosite-path", alias="geodata-path")]
+    pub geosite_path: Option<String>,
 }
 
 #[allow(dead_code)]
@@ -121,6 +152,24 @@ pub struct DnsConfig {
 pub struct WsOpts {
     #[serde(default)]
     pub path: Option<String>,
+    #[serde(default)]
+    pub host: Option<String>,
+    #[serde(default, rename = "v2ray-http-upgrade")]
+    pub http_upgrade: bool,
+    #[serde(default, deserialize_with = "deserialize_string_map")]
+    pub headers: HashMap<String, String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct XHttpOpts {
+    #[serde(default)]
+    pub host: Option<String>,
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub mode: Option<String>,
+    #[serde(default, rename = "x-padding-bytes", deserialize_with = "deserialize_port_opt")]
+    pub padding: Option<u16>,
     #[serde(default, deserialize_with = "deserialize_string_map")]
     pub headers: HashMap<String, String>,
 }
@@ -169,14 +218,20 @@ pub struct ProxyConfig {
     pub alpn: Vec<String>,
     #[serde(default)]
     pub network: Option<String>,
-    #[serde(default, rename = "ws-opts")]
+    #[serde(default, rename = "ws-opts", alias = "httpupgrade-opts")]
     pub ws_opts: Option<WsOpts>,
     #[serde(default, rename = "grpc-opts")]
     pub grpc_opts: Option<GrpcOpts>,
+    #[serde(default, rename = "xhttp-opts", alias = "splithttp-opts")]
+    pub xhttp_opts: Option<XHttpOpts>,
     #[serde(default, rename = "reality-opts")]
     pub reality_opts: Option<RealityOpts>,
     #[serde(default)]
     pub udp: Option<bool>,
+    #[serde(default, rename = "packet-encoding")]
+    pub packet_encoding: Option<String>,
+    #[serde(default)]
+    pub mux: bool,
     #[serde(default)]
     pub flow: Option<String>,
     #[serde(default, rename = "client-fingerprint")]
@@ -281,6 +336,8 @@ struct LegacyTomlConfig {
     socks5: SocketAddr,
     http_connect: SocketAddr,
     default_action: LegacyAction,
+    #[serde(default)]
+    dns: DnsConfig,
     #[serde(default)]
     rules: Vec<LegacyRule>,
 }
@@ -416,12 +473,16 @@ where
 
 #[derive(Deserialize, Default)]
 struct MihomoYamlConfig {
+    #[serde(default, rename = "strict-routing")]
+    strict_routing: bool,
     #[serde(default, deserialize_with = "deserialize_port_opt")]
     port: Option<u16>,
     #[serde(default, rename = "socks-port", deserialize_with = "deserialize_port_opt")]
     socks_port: Option<u16>,
     #[serde(default, rename = "mixed-port", deserialize_with = "deserialize_port_opt")]
     mixed_port: Option<u16>,
+    #[serde(default, rename="redir-port", deserialize_with="deserialize_port_opt")]
+    redir_port: Option<u16>,
     #[serde(default, rename = "allow-lan", deserialize_with = "deserialize_null_default")]
     allow_lan: bool,
     #[serde(default, rename = "bind-address")]
@@ -440,6 +501,8 @@ struct MihomoYamlConfig {
     authentication: Vec<String>,
     #[serde(default, rename = "mmdb-path")]
     mmdb_path: Option<String>,
+    #[serde(default, rename = "geosite-path", alias = "geodata-path")]
+    site_path: Option<String>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     dns: DnsConfig,
     #[serde(default, deserialize_with = "deserialize_null_default")]
@@ -474,11 +537,13 @@ pub fn load_config(path: Option<&Path>, content: &str) -> io::Result<AppConfig> 
         .map(|e| matches!(e, "yaml" | "yml"))
         .unwrap_or_else(|| looks_like_yaml(content));
 
-    if is_yaml {
+    let cfg = if is_yaml {
         parse_mihomo_yaml(content)
     } else {
         parse_legacy_toml(content)
-    }
+    }?;
+    crate::dns::validate_config(&cfg.dns)?;
+    Ok(cfg)
 }
 
 fn looks_like_yaml(content: &str) -> bool {
@@ -537,8 +602,10 @@ fn parse_legacy_toml(content: &str) -> io::Result<AppConfig> {
 
     Ok(AppConfig {
         source_format: "legacy-toml".to_owned(),
+        strict_routing: false,
         socks5: Some(legacy.socks5),
         http_connect: Some(legacy.http_connect),
+        redir: None,
         mixed: None,
         allow_lan: false,
         mode: RouteMode::Rule,
@@ -548,7 +615,7 @@ fn parse_legacy_toml(content: &str) -> io::Result<AppConfig> {
         secret: None,
         authentication: Vec::new(),
         mmdb_path: None,
-        dns: DnsConfig::default(),
+        dns: legacy.dns,
         tun: TunConfig::default(),
         proxies: Vec::new(),
         proxy_groups: Vec::new(),
@@ -561,11 +628,20 @@ fn parse_legacy_toml(content: &str) -> io::Result<AppConfig> {
 }
 
 fn parse_mihomo_yaml(content: &str) -> io::Result<AppConfig> {
-    let yaml: MihomoYamlConfig = serde_yaml::from_str(content)
+    let mut yaml: MihomoYamlConfig = serde_yaml::from_str(content)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("YAML parse error: {e}")))?;
 
+    if yaml.site_path.is_some() { yaml.dns.geosite_path = yaml.site_path.take(); }
+    let strict = yaml.strict_routing;
     let mut warnings = Vec::new();
+    for key in yaml.dns.extra.keys(){
+        if strict {return Err(strict_policy_error(format!("unsupported dns field: {key}")))}
+        warnings.push(format!("ignored unsupported dns field: {key}"));
+    }
     for key in yaml.unknown.keys() {
+        if strict {
+            return Err(strict_policy_error(format!("unsupported YAML field `{key}`")));
+        }
         warnings.push(format!("ignored unsupported YAML field: `{key}`"));
     }
 
@@ -574,7 +650,11 @@ fn parse_mihomo_yaml(content: &str) -> io::Result<AppConfig> {
     let socks5 = yaml.socks_port.map(|p| SocketAddr::new(bind_ip, p));
     let http_connect = yaml.port.map(|p| SocketAddr::new(bind_ip, p));
 
-    if mixed.is_none() && socks5.is_none() && http_connect.is_none() {
+    let redir = yaml.redir_port.map(|p| SocketAddr::new(bind_ip,p));
+    if redir.is_some_and(|a| !cfg!(target_os="linux") || !a.is_ipv4() || a.port()==0) {
+        return Err(io::Error::new(io::ErrorKind::Unsupported,"redir-port requires Linux IPv4 TCP"));
+    }
+    if redir.is_none() && mixed.is_none() && socks5.is_none() && http_connect.is_none() {
         mixed = Some(SocketAddr::new(bind_ip, 7890));
         warnings.push("no inbound port specified; defaulting mixed-port to 7890".to_owned());
     }
@@ -583,6 +663,9 @@ fn parse_mihomo_yaml(content: &str) -> io::Result<AppConfig> {
         Some(raw) => match RouteMode::parse(raw) {
             Some(mode) => mode,
             None => {
+                if strict {
+                    return Err(strict_policy_error(format!("unknown mode `{raw}`")));
+                }
                 warnings.push(format!("unknown mode `{raw}`, falling back to `rule`"));
                 RouteMode::Rule
             }
@@ -627,6 +710,7 @@ fn parse_mihomo_yaml(content: &str) -> io::Result<AppConfig> {
     for (idx, item) in yaml.proxies.into_iter().enumerate() {
         match serde_yaml::from_value::<ProxyConfig>(item) {
             Ok(p) => proxies.push(p),
+            Err(_) if strict => return Err(strict_policy_error(format!("malformed proxy #{}", idx + 1))),
             Err(err) => warnings.push(format!("skipped malformed proxy #{}: {err}", idx + 1)),
         }
     }
@@ -634,6 +718,7 @@ fn parse_mihomo_yaml(content: &str) -> io::Result<AppConfig> {
     for (idx, item) in yaml.proxy_groups.into_iter().enumerate() {
         match serde_yaml::from_value::<ProxyGroupConfig>(item) {
             Ok(g) => proxy_groups.push(g),
+            Err(_) if strict => return Err(strict_policy_error(format!("malformed proxy-group #{}", idx + 1))),
             Err(err) => warnings.push(format!("skipped malformed proxy-group #{}: {err}", idx + 1)),
         }
     }
@@ -643,6 +728,7 @@ fn parse_mihomo_yaml(content: &str) -> io::Result<AppConfig> {
             Ok(p) => {
                 proxy_providers.insert(name, p);
             }
+            Err(_) if strict => return Err(strict_policy_error(format!("malformed proxy-provider `{name}`"))),
             Err(err) => warnings.push(format!("skipped malformed proxy-provider `{name}`: {err}")),
         }
     }
@@ -652,6 +738,7 @@ fn parse_mihomo_yaml(content: &str) -> io::Result<AppConfig> {
             Ok(r) => {
                 rule_providers.insert(name, r);
             }
+            Err(_) if strict => return Err(strict_policy_error(format!("malformed rule-provider `{name}`"))),
             Err(err) => warnings.push(format!("skipped malformed rule-provider `{name}`: {err}")),
         }
     }
@@ -660,8 +747,10 @@ fn parse_mihomo_yaml(content: &str) -> io::Result<AppConfig> {
 
     Ok(AppConfig {
         source_format: "mihomo-yaml".to_owned(),
+        strict_routing: strict,
         socks5,
         http_connect,
+        redir,
         mixed,
         allow_lan: yaml.allow_lan,
         mode,
@@ -678,9 +767,58 @@ fn parse_mihomo_yaml(content: &str) -> io::Result<AppConfig> {
         proxy_providers,
         rule_providers,
         rules,
-        default_target: "DIRECT".to_owned(),
+        default_target: if strict { "REJECT" } else { "DIRECT" }.to_owned(),
         warnings,
     })
+}
+
+pub(crate) fn strict_policy_error(message: impl std::fmt::Display) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, format!("strict routing: {message}"))
+}
+
+impl AppConfig {
+    pub(crate) fn validate_policy_outbounds(
+        &self,
+        proxy_sets: &HashMap<String, Vec<ProxyConfig>>,
+    ) -> io::Result<()> {
+        if !self.strict_routing {
+            return Ok(());
+        }
+        let mut names = HashSet::from(["DIRECT", "REJECT", "PASS"]);
+        for name in self.proxies.iter().chain(proxy_sets.values().flatten()).map(|p| p.name.as_str())
+            .chain(self.proxy_groups.iter().map(|g| g.name.as_str()))
+        {
+            if name.trim().is_empty() || name.trim() != name || name.contains(',')
+                || ["DIRECT", "REJECT", "PASS"].iter().any(|builtin| name.eq_ignore_ascii_case(builtin))
+                || !names.insert(name)
+            {
+                return Err(strict_policy_error(format!("invalid, reserved, or duplicate outbound name `{name}`")));
+            }
+        }
+        let known = |name: &str| names.contains(name) || name.eq_ignore_ascii_case("DIRECT") || name.eq_ignore_ascii_case("REJECT");
+        for proxy in self.proxies.iter().chain(proxy_sets.values().flatten()) {
+            if proxy.server.trim().is_empty() || proxy.port == 0 {
+                return Err(strict_policy_error(format!("proxy `{}` requires a server and nonzero port", proxy.name)));
+            }
+            if let Some(name) = &proxy.dialer_proxy && !known(name) {
+                return Err(strict_policy_error(format!("proxy `{}` references unknown dialer-proxy `{name}`", proxy.name)));
+            }
+            crate::outbound::validate_dialer_proxy(proxy)
+                .map_err(|err| strict_policy_error(format!("proxy `{}`: {err}", proxy.name)))?;
+        }
+        for group in &self.proxy_groups {
+            if !matches!(group.group_type.trim().to_ascii_lowercase().as_str(), "select" | "url-test" | "fallback" | "load-balance") {
+                return Err(strict_policy_error(format!("unsupported proxy-group type `{}` for `{}`", group.group_type, group.name)));
+            }
+            if let Some(key) = group.extra.keys().min() {
+                return Err(strict_policy_error(format!("unsupported proxy-group field `{key}` for `{}`", group.name)));
+            }
+            if let Some(name) = group.proxies.iter().find(|name| !known(name)) {
+                return Err(strict_policy_error(format!("proxy-group `{}` references unknown outbound `{name}`", group.name)));
+            }
+        }
+        Ok(())
+    }
 }
 
 fn resolve_bind_ip(allow_lan: bool, bind_address: Option<&str>) -> io::Result<IpAddr> {
@@ -777,7 +915,7 @@ fn parse_singbox_json(content: &str) -> io::Result<AppConfig> {
                     });
                 }
                 "shadowsocks" | "vmess" | "trojan" | "vless" | "hysteria2" | "tuic" | "wireguard"
-                | "socks" | "http" => {
+                | "socks" | "http" | "anytls" => {
                     let tls_obj = ob.get("tls");
                     let tls_enabled = tls_obj.and_then(|t| t.get("enabled")).and_then(|v| v.as_bool());
                     let sni = tls_obj
@@ -800,11 +938,32 @@ fn parse_singbox_json(content: &str) -> io::Result<AppConfig> {
                     });
                     let transport = ob.get("transport");
                     let net_type = transport.and_then(|t| t.get("type")).and_then(|v| v.as_str()).map(str::to_owned);
-                    let ws_opts = if net_type.as_deref() == Some("ws") {
+                    let ws_opts = if matches!(net_type.as_deref(), Some("ws" | "httpupgrade")) {
                         Some(WsOpts {
                             path: transport.and_then(|t| t.get("path")).and_then(|v| v.as_str()).map(str::to_owned),
-                            headers: HashMap::new(),
+                            host: transport.and_then(|t| t.get("host")).and_then(|v| v.as_str()).map(str::to_owned),
+                            http_upgrade: false,
+                            headers: transport
+                                .and_then(|t| t.get("headers"))
+                                .and_then(|v| v.as_object())
+                                .into_iter()
+                                .flatten()
+                                .filter_map(|(name, value)| {
+                                    let header = if let Some(text) = value.as_str() {
+                                        text.to_owned()
+                                    } else {
+                                        value.as_array()?.iter().map(|v| v.as_str()).collect::<Option<Vec<_>>>()?.join(", ")
+                                    };
+                                    Some((name.clone(), header))
+                                })
+                                .collect(),
                         })
+                    } else {
+                        None
+                    };
+                    let xhttp_opts = if matches!(net_type.as_deref(), Some("xhttp" | "splithttp")) {
+                        Some(serde_json::from_value::<XHttpOpts>(transport.unwrap().clone())
+                            .map_err(io::Error::other)?)
                     } else {
                         None
                     };
@@ -834,14 +993,31 @@ fn parse_singbox_json(content: &str) -> io::Result<AppConfig> {
                         tls: tls_enabled,
                         sni,
                         skip_cert_verify: skip_cert,
-                        alpn: Vec::new(),
+                        alpn: if kind == "anytls" || net_type.as_deref() == Some("httpupgrade") {
+                            tls_obj
+                                .and_then(|tls| tls.get("alpn"))
+                                .and_then(|alpn| alpn.as_array())
+                                .into_iter()
+                                .flatten()
+                                .filter_map(|entry| entry.as_str().map(str::to_owned))
+                                .collect()
+                        } else {
+                            Vec::new()
+                        },
                         network: net_type,
                         ws_opts,
                         grpc_opts,
+                        xhttp_opts,
                         reality_opts,
                         udp: Some(true),
+                        packet_encoding: ob.get("packet_encoding").and_then(|v| v.as_str()).map(str::to_owned),
+                        mux: ob.get("mux").and_then(|value| value.as_bool()).unwrap_or(false),
                         flow: ob.get("flow").and_then(|v| v.as_str()).map(str::to_owned),
-                        client_fingerprint: None,
+                        client_fingerprint: tls_obj
+                            .and_then(|tls| tls.get("utls"))
+                            .filter(|utls| utls.get("enabled").and_then(|value| value.as_bool()) == Some(true))
+                            .and_then(|utls| utls.get("fingerprint"))
+                            .and_then(|value| value.as_str()).map(str::to_owned),
                         alter_id: Some(0),
                         up: None,
                         down: None,
@@ -905,6 +1081,7 @@ fn parse_singbox_json(content: &str) -> io::Result<AppConfig> {
                 ("domain", "DOMAIN"),
                 ("domain_suffix", "DOMAIN-SUFFIX"),
                 ("domain_keyword", "DOMAIN-KEYWORD"),
+                ("domain_regex", "DOMAIN-REGEX"),
                 ("ip_cidr", "IP-CIDR"),
                 ("geoip", "GEOIP"),
             ] {
@@ -940,8 +1117,10 @@ fn parse_singbox_json(content: &str) -> io::Result<AppConfig> {
 
     Ok(AppConfig {
         source_format: "sing-box-json".to_owned(),
+        strict_routing: false,
         socks5,
         http_connect,
+        redir: None,
         mixed,
         allow_lan,
         mode: RouteMode::Rule,
@@ -965,7 +1144,23 @@ fn parse_singbox_json(content: &str) -> io::Result<AppConfig> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn geodata_aliases_and_unknown_fields(){
+        for yaml in ["dns: {geosite-path: explicit.dat}","dns: {geodata-path: explicit.dat}","geodata-path: explicit.dat"]{
+            assert_eq!(parse_mihomo_yaml(yaml).unwrap().dns.geosite_path.as_deref(),Some("explicit.dat"));
+        }
+        let cfg=parse_mihomo_yaml("dns: {typo: true}").unwrap();
+        assert!(cfg.warnings.iter().any(|w|w=="ignored unsupported dns field: typo"));
+        assert!(parse_mihomo_yaml("strict-routing: true\ndns: {typo: true}").is_err());
+    }
     use super::*;
+
+    #[test]
+    fn strict_mihomo_rejects_malformed_policy_objects() {
+        let yaml = "strict-routing: true\nproxies:\n  - {name: Broken}\n";
+        let err = load_config(Some(Path::new("config.yaml")), yaml).unwrap_err();
+        assert!(err.to_string().contains("malformed proxy #1"), "{err}");
+    }
 
     #[test]
     fn parses_mihomo_yaml_tolerantly() {

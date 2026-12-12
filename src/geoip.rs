@@ -3,6 +3,8 @@ use std::path::{Path, PathBuf};
 
 use maxminddb::geoip2;
 
+const MAX_DATABASE_BYTES: usize = 128 * 1024 * 1024;
+
 pub struct GeoIpDb {
     reader: Option<maxminddb::Reader<Vec<u8>>>,
     loaded_path: Option<PathBuf>,
@@ -22,8 +24,8 @@ impl GeoIpDb {
         candidates.push(PathBuf::from("geoip.mmdb"));
 
         for path in candidates {
-            if path.is_file()
-                && let Ok(reader) = maxminddb::Reader::open_readfile(&path)
+            if let Ok(data) = crate::provider::read_bounded_file(&path, MAX_DATABASE_BYTES)
+                && let Ok(reader) = maxminddb::Reader::from_source(data)
             {
                 return Self {
                     reader: Some(reader),

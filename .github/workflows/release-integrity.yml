@@ -1,0 +1,86 @@
+name: Release integrity
+on:
+  push:
+    tags: ['v*']
+    branches: ['release/0.1.x']
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        required: true
+        type: string
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ inputs.tag || github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Locate the most recent published release on branch pushes
+        if: github.event_name == 'push' && github.ref_type == 'branch'
+        run: |
+          set -euo pipefail
+          published=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" --jq '.[] | select(.draft == false) | .tag_name')
+          for tag in $(git tag --merged HEAD --list 'v0.1.*' --sort=-version:refname); do
+            if grep -Fxq "$tag" <<< "$published"; then
+              echo "TAG=$tag" >> "$GITHUB_ENV"
+              exit 0
+            fi
+          done
+          echo 'No published release in this series' >&2
+          exit 1
+      - name: Check protected branch ancestry
+        run: |
+          set -eu
+          for branch in main release/0.1.x; do
+            if git merge-base --is-ancestor "refs/tags/$TAG" "origin/$branch" &&
+               gh api "repos/$GITHUB_REPOSITORY/branches/${branch//\//%2F}" --jq .protected | grep -qx true; then
+              exit 0
+            fi
+          done
+          exit 1
+      - name: Verify every release asset and body
+        if: github.event_name != 'push' || github.ref_type == 'branch'
+        run: |
+          set -eu
+          temp=$(mktemp -d)
+          gh release download "$TAG" -D "$temp/assets"
+          gh release view "$TAG" --json body --jq .body > "$temp/description"
+          cd "$temp/assets"
+          test -s SHA256SUMS.txt
+          sed -i 's/\r$//' SHA256SUMS.txt
+          sha256sum --strict -c SHA256SUMS.txt
+          while IFS= read -r line || [ -n "$line" ]; do
+            test -n "$line"
+            grep -Fq -- "$line" ../description
+          done < SHA256SUMS.txt
+          for asset in *; do
+            if [ "$asset" != SHA256SUMS.txt ]; then
+              digest=$(sha256sum "$asset")
+              grep -Fqx "$digest" SHA256SUMS.txt
+              grep -Fq "$digest" ../description
+            fi
+          done
+
+  windows-assets:
+    needs: verify
+    if: github.event_name == 'release' || github.event_name == 'workflow_dispatch'
+    runs-on: windows-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ inputs.tag || github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check signatures and build mode on downloaded artifacts
+        shell: pwsh
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP 'published-assets'
+          gh release download $env:TAG -D $dir
+          if ($LASTEXITCODE) { throw 'Download failed' }
+          ./scripts/verify-windows-assets.ps1 -Directory $dir

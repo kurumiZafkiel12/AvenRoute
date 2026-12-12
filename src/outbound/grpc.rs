@@ -19,7 +19,7 @@ pub async fn wrap_grpc(
         .initial_connection_window_size(8 * 1024 * 1024)
         .handshake(stream)
         .await
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("h2 handshake failed: {e}")))?;
+        .map_err(|e| io::Error::other(format!("h2 handshake failed: {e}")))?;
 
     tokio::spawn(async move {
         let _ = conn.await;
@@ -50,11 +50,11 @@ pub async fn wrap_grpc(
 
     let (response_fut, send_stream) = send_req
         .send_request(req, false)
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("gRPC send_request: {e}")))?;
+        .map_err(|e| io::Error::other(format!("gRPC send_request: {e}")))?;
 
     let response = response_fut
         .await
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("gRPC response error: {e}")))?;
+        .map_err(|e| io::Error::other(format!("gRPC response error: {e}")))?;
     if !response.status().is_success() {
         return Err(io::Error::new(
             io::ErrorKind::ConnectionRefused,
@@ -195,7 +195,7 @@ impl AsyncRead for GrpcByteStream {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(None) => return Poll::Ready(Ok(())),
                 Poll::Ready(Some(Err(e))) => {
-                    return Poll::Ready(Err(io::Error::new(io::ErrorKind::Other, e)));
+                    return Poll::Ready(Err(io::Error::other(e)));
                 }
                 Poll::Ready(Some(Ok(chunk))) => {
                     let len = chunk.len();
@@ -221,20 +221,20 @@ impl AsyncWrite for GrpcByteStream {
         let frame = encode_gun_frame(&buf[..chunk_len]);
         this.send.reserve_capacity(frame.len());
         match this.send.poll_capacity(cx) {
-            Poll::Pending => return Poll::Pending,
+            Poll::Pending => Poll::Pending,
             Poll::Ready(None) => {
-                return Poll::Ready(Err(io::Error::new(
+                Poll::Ready(Err(io::Error::new(
                     io::ErrorKind::BrokenPipe,
                     "gRPC send stream closed",
-                )));
+                )))
             }
             Poll::Ready(Some(Err(e))) => {
-                return Poll::Ready(Err(io::Error::new(io::ErrorKind::Other, e)));
+                Poll::Ready(Err(io::Error::other(e)))
             }
             Poll::Ready(Some(Ok(_cap))) => {
                 this.send
                     .send_data(frame, false)
-                    .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
+                    .map_err(io::Error::other)?;
                 Poll::Ready(Ok(chunk_len))
             }
         }

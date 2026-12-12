@@ -1,0 +1,2 @@
+/dist/** export-ignore
+/vendor/*.zip export-ignore

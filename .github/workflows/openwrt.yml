@@ -1,0 +1,59 @@
+name: AvenRoute OpenWrt
+on:
+  workflow_call:
+  workflow_dispatch:
+  push:
+    branches: [fix/0.1.5-release-gate]
+permissions:
+  contents: read
+jobs:
+  mipsel:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rust-src
+      - uses: Swatinem/rust-cache@v2
+      - name: Test AvenRoute and transparent TCP
+        run: |
+          set -euo pipefail
+          sh -n openwrt/usr/libexec/avenroute-lan
+          sh -n openwrt/etc/init.d/avenroute
+          flags="--locked --no-default-features --features openwrt"
+          cargo tree $flags --prefix none > deps
+          if grep -E '^(ring|quinn|rustls|reqwest|maxminddb|smoltcp) ' deps; then exit 1; fi
+          cargo test $flags
+          cargo build $flags
+          sudo unshare -n bash tests/redir.sh "$PWD/target/debug/AvenRoute"
+          sudo unshare -n bash tests/openwrt.sh "$PWD/target/debug/AvenRoute"
+      - name: Cross build and execute in QEMU
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y qemu-user
+          curl -fsSL --retry 3 https://downloads.openwrt.org/releases/24.10.4/targets/ramips/mt7621/openwrt-toolchain-24.10.4-ramips-mt7621_gcc-13.3.0_musl.Linux-x86_64.tar.zst -o sdk.tar.zst
+          echo 'de22b21a116aee1e14367c75ff86a5735e4c8c8fe4c8b3ffea778f6495c6e5ca  sdk.tar.zst' | sha256sum -c -
+          tar xf sdk.tar.zst
+          tc=$(echo "$PWD"/openwrt-toolchain-*/toolchain-*)
+          export STAGING_DIR="$tc"
+          export CARGO_TARGET_MIPSEL_UNKNOWN_LINUX_MUSL_LINKER="$tc/bin/mipsel-openwrt-linux-musl-gcc"
+          export CARGO_TARGET_MIPSEL_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-C link-self-contained=no -C target-feature=-crt-static -C panic=abort"
+          cargo +nightly build --locked -Zbuild-std=std,panic_abort --no-default-features --features openwrt --profile router --target mipsel-unknown-linux-musl
+          bin=openwrt/usr/bin/AvenRoute
+          install -Dm755 target/mipsel-unknown-linux-musl/router/AvenRoute "$bin"
+          chmod 600 openwrt/etc/avenroute.yaml
+          file "$bin" | grep 'LSB.*MIPS'
+          mkdir -p sysroot/lib
+          cp -L "$tc"/lib/libc.so sysroot/lib/ld-musl-mipsel-sf.so.1
+          cp -L "$tc"/lib/libgcc_s.so.1 sysroot/lib/
+          version=$(awk -F'"' '/^version =/{print $2;exit}' Cargo.toml)
+          qemu-mipsel -L sysroot "$bin" --version | grep -Fx "AvenRoute $version"
+          qemu-mipsel -L sysroot "$bin" --firewall openwrt/etc/avenroute.yaml | diff - <(printf '1082\n192.0.2.10\n')
+          python3 tests/router_relay.py qemu-mipsel -L sysroot "$bin"
+          tar --owner=0 --group=0 -C openwrt -czf "AvenRoute-$version-openwrt-mipsel_24kc.tar.gz" etc usr
+      - uses: actions/upload-artifact@v4
+        with:
+          name: openwrt-mipsel
+          path: AvenRoute-*-openwrt-*.tar.gz
+          if-no-files-found: error

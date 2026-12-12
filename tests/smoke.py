@@ -225,7 +225,7 @@ action = "reject"
             process.stdout.close()
 
 
-def smoke_mihomo_yaml(executable):
+def smoke_mihomo_yaml(executable, expected_version):
     with contextlib.ExitStack() as stack:
         echo_tcp = stack.enter_context(socketserver.ThreadingTCPServer(("127.0.0.1", 0), Echo))
         plain_http = stack.enter_context(socketserver.ThreadingTCPServer(("127.0.0.1", 0), PlainHttpHandler))
@@ -302,7 +302,7 @@ rules:
         )
         stack.callback(lambda: (proc.terminate(), proc.wait(timeout=5), proc.stdout.close()))
 
-        assert proc.stdout.readline().startswith("AvenRoute 0.1.1")
+        assert proc.stdout.readline().strip() == f"AvenRoute {expected_version}"
         mixed_line = proc.stdout.readline().strip()
         api_line = proc.stdout.readline().strip()
         assert mixed_line.startswith("MIXED "), mixed_line
@@ -339,7 +339,7 @@ rules:
 
         # Clash API /version, /configs, /proxies, /rules, /connections
         st, ver = api_call(api_url, "/version", token="top-secret-token")
-        assert st == 200 and ver["version"] == "0.1.1" and ver["meta"] is True
+        assert st == 200 and ver["version"] == expected_version and ver["meta"] is True
 
         st, proxies = api_call(api_url, "/proxies", token="top-secret-token")
         assert st == 200 and proxies["proxies"]["Proxy"]["now"] == "UpstreamSocks"
@@ -363,7 +363,101 @@ rules:
         print("PASS [Mihomo YAML + Mixed + UDP + Upstream + Clash API]: all checks passed")
 
 
+def smoke_dns(executable):
+    import struct
+
+    def query(name, kind=1):
+        return (b"\xab\xcd\x01\x00\x00\x01" + bytes(6)
+                + b"".join(bytes([len(label)]) + label.encode() for label in name.split("."))
+                + b"\x00" + struct.pack("!HH", kind, 1))
+
+    class LocalDns(socketserver.BaseRequestHandler):
+        def handle(self):
+            data, sock = self.request
+            is_a = data[-4:-2] == b"\x00\x01"
+            is_mx = data[-4:-2] == b"\x00\x0f"
+            answer = (b"\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04\x7f\x00\x00\x01" if is_a
+                      else b"\xc0\x0c\x00\x0f\x00\x01\x00\x00\x00\x3c\x00\x04\x00\x0a\xc0\x0c" if is_mx
+                      else b"")
+            sock.sendto(data[:2] + b"\x81\x80\x00\x01" + struct.pack("!H", bool(answer))
+                        + bytes(4) + data[12:] + answer, self.client_address)
+
+    with contextlib.ExitStack() as stack:
+        ns = stack.enter_context(socketserver.UDPServer(("127.0.0.1", 0), LocalDns))
+        echo = stack.enter_context(socketserver.TCPServer(("127.0.0.1", 0), Echo))
+        for server in (ns, echo):
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            stack.callback(server.shutdown)
+        directory = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+        cfg = directory / "dns.yaml"
+        source = f"""mixed-port: 0
+external-controller: 127.0.0.1:0
+dns:
+  enable: true
+  listen: 127.0.0.1:0
+  enhanced-mode: fake-ip
+  fake-ip-range: 198.18.2.0/24
+  fake-ip-filter: ['*.local.test']
+  system-resolver-fallback: false
+  nameserver: ['127.0.0.1:{ns.server_address[1]}']
+rules: ['DOMAIN,through.test,DIRECT', 'MATCH,REJECT']
+"""
+        cfg.write_text(source)
+
+        proc = subprocess.Popen([executable, "-f", str(cfg)], stdout=subprocess.PIPE, text=True)
+        stdout = proc.stdout
+        assert stdout is not None
+        stack.callback(lambda: (proc.terminate(), proc.wait(timeout=5), stdout.close()))
+        lines = [stdout.readline().strip() for _ in range(3)]
+        assert lines[2].startswith("DNS "), lines
+        lines.append(stdout.readline().strip())
+        ports = dict(line.split(" ", 1) for line in lines)
+        dns = ("127.0.0.1", int(ports["DNS"].rsplit(":", 1)[1]))
+        mixed = ("127.0.0.1", int(ports["MIXED"].rsplit(":", 1)[1]))
+        api_url = ports["API"]
+
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
+            client.settimeout(4)
+            client.connect(dns)
+
+            def udp(name, kind=1):
+                packet = query(name, kind)
+                client.send(packet)
+                reply = client.recv(4096)
+                assert reply[:2] == packet[:2] and reply[3] & 15 == 0, reply
+                return reply
+
+            reply = udp("through.test")
+            assert reply[6:8] == b"\x00\x01"
+            fake = ipaddress.IPv4Address(reply[-4:])
+            assert fake in ipaddress.ip_network("198.18.2.0/24")
+            assert udp("ThRoUgH.Test")[-4:] == fake.packed
+            assert udp("through.test", 28)[6:8] == bytes(2)
+            assert udp("host.local.test")[-4:] == socket.inet_aton("127.0.0.1")
+            assert udp("host.local.test", 15)[-4:] == b"\x00\x0a\xc0\x0c"
+
+        with socket.create_connection(dns, timeout=4) as client:
+            packet = query("through.test")
+            client.sendall(struct.pack("!H", len(packet)) + packet)
+            assert receive(client, struct.unpack("!H", receive(client, 2))[0])[-4:] == fake.packed
+
+        socks_request(mixed, echo.server_address[1], str(fake), 0, b"fake-ip-through-router")
+        st, _ = api_call(api_url, "/configs", method="PUT", body={"path": str(cfg)})
+        assert st == 204
+        socks_request(mixed, echo.server_address[1], str(fake), 0, b"fake-ip-after-reload")
+        cfg.write_text(source.replace("listen: 127.0.0.1:0", "listen: 127.0.0.1:53"))
+        try:
+            api_call(api_url, "/configs", method="PUT", body={"path": str(cfg)})
+            raise AssertionError("reload unexpectedly changed the bound DNS listener")
+        except urllib.error.HTTPError as exc:
+            assert exc.code == 400
+        print("PASS [DNS]: UDP/TCP, forwarding, Fake-IP routing and reload")
+
+
 if __name__ == "__main__":
     exe = str(Path(sys.argv[1]).resolve())
     smoke_legacy_toml(exe)
-    smoke_mihomo_yaml(exe)
+    product, expected_version = subprocess.check_output([exe, "--version"], text=True).strip().split()
+    assert product == "AvenRoute"
+    smoke_mihomo_yaml(exe, expected_version)
+    smoke_dns(exe)

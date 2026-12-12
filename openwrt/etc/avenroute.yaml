@@ -1,0 +1,6 @@
+redir-port: 1082
+# Replace this documentation address and password. Use a literal IP.
+proxies:
+  - {name: edge, type: ss, server: 192.0.2.10, port: 8388, cipher: aes-256-gcm, password: CHANGE-ME}
+rules:
+  - MATCH,edge

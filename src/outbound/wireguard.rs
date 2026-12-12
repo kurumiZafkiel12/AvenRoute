@@ -1,4 +1,3 @@
-use std::collections::VecDeque;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -11,7 +10,6 @@ use chacha20poly1305::aead::{AeadInPlace, KeyInit};
 use chacha20poly1305::ChaCha20Poly1305;
 use rand::RngCore;
 use smoltcp::iface::{Config as IfaceConfig, Interface, SocketSet};
-use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
 use smoltcp::socket::tcp::{Socket as TcpSocket, SocketBuffer as TcpSocketBuffer};
 use smoltcp::time::Instant as SmolInstant;
 use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr, IpEndpoint};
@@ -21,6 +19,7 @@ use tokio::time::timeout;
 use x25519_dalek::{PublicKey, StaticSecret};
 
 use crate::dns::DnsResolver;
+use crate::ip_device::IpDevice;
 use crate::outbound::tls::BoxStream;
 use crate::route::Target;
 
@@ -308,68 +307,7 @@ impl WgTransportSession {
     }
 }
 
-// --- Pure-Rust Userspace IP/TCP Device via smoltcp ---
-
-struct WgMemoryDevice {
-    rx_queue: VecDeque<Vec<u8>>,
-    tx_queue: VecDeque<Vec<u8>>,
-    mtu: usize,
-}
-
-impl WgMemoryDevice {
-    fn new(mtu: usize) -> Self {
-        Self {
-            rx_queue: VecDeque::new(),
-            tx_queue: VecDeque::new(),
-            mtu,
-        }
-    }
-}
-
-struct WgRxToken(Vec<u8>);
-impl RxToken for WgRxToken {
-    fn consume<R, F>(mut self, f: F) -> R
-    where
-        F: FnOnce(&[u8]) -> R,
-    {
-        f(&mut self.0)
-    }
-}
-
-struct WgTxToken<'a>(&'a mut VecDeque<Vec<u8>>);
-impl<'a> TxToken for WgTxToken<'a> {
-    fn consume<R, F>(self, len: usize, f: F) -> R
-    where
-        F: FnOnce(&mut [u8]) -> R,
-    {
-        let mut buf = vec![0u8; len];
-        let res = f(&mut buf);
-        self.0.push_back(buf);
-        res
-    }
-}
-
-impl Device for WgMemoryDevice {
-    type RxToken<'a> = WgRxToken where Self: 'a;
-    type TxToken<'a> = WgTxToken<'a> where Self: 'a;
-
-    fn receive(&mut self, _timestamp: SmolInstant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
-        let pkt = self.rx_queue.pop_front()?;
-        Some((WgRxToken(pkt), WgTxToken(&mut self.tx_queue)))
-    }
-
-    fn transmit(&mut self, _timestamp: SmolInstant) -> Option<Self::TxToken<'_>> {
-        Some(WgTxToken(&mut self.tx_queue))
-    }
-
-    fn capabilities(&self) -> DeviceCapabilities {
-        let mut caps = DeviceCapabilities::default();
-        caps.medium = Medium::Ip;
-        caps.max_transmission_unit = self.mtu;
-        caps
-    }
-}
-
+#[expect(clippy::too_many_arguments, reason="Keep the established protocol adapter signature")]
 pub async fn connect_wireguard(
     server: &str,
     port: u16,
@@ -428,6 +366,7 @@ pub async fn connect_wireguard(
         "[::]:0"
     };
     let udp = UdpSocket::bind(bind_addr).await?;
+    crate::egress::bind(&udp,peer_endpoint)?;
     udp.connect(peer_endpoint).await?;
 
     // Perform WireGuard Noise_IKpsk2 handshake
@@ -446,7 +385,7 @@ pub async fn connect_wireguard(
     let mtu_val = usize::from(mtu.unwrap_or(1280).clamp(576, 1500));
 
     tokio::spawn(async move {
-        let mut device = WgMemoryDevice::new(mtu_val);
+        let mut device = IpDevice::new(mtu_val);
         let iface_cfg = IfaceConfig::new(HardwareAddress::Ip);
         let mut iface = Interface::new(iface_cfg, &mut device, SmolInstant::now());
         iface.update_ip_addrs(|addrs| {
@@ -486,14 +425,13 @@ pub async fn connect_wireguard(
             // Deliver received TCP data to bridge_side
             {
                 let sock = sockets.get_mut::<TcpSocket>(handle);
-                if sock.can_recv() {
-                    if let Ok(data) = sock.recv(|buf| (buf.len(), buf.to_vec()))
+                if sock.can_recv()
+                    && let Ok(data) = sock.recv(|buf| (buf.len(), buf.to_vec()))
                         && !data.is_empty()
                         && bridge_side.write_all(&data).await.is_err()
                     {
                         return;
                     }
-                }
                 if !sock.is_open() {
                     return;
                 }

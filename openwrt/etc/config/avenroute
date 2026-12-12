@@ -1,0 +1,2 @@
+config router 'main'
+    option interface 'br-lan'

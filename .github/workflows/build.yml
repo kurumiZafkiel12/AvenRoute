@@ -2,41 +2,109 @@ name: build
 
 on:
   push:
-    branches: [main]
+    branches: [main, 'release/**', 'fix/linux-tun', 'fix/windows-tun-native']
     tags: ['v*']
   pull_request:
     branches: [main]
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  test:
+  router:
+    uses: ./.github/workflows/openwrt.yml
+  linux:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        features: ['', '--features chrome-tls']
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.features == '' && 'default' || 'chrome' }}
+      - name: Test
+        env:
+          FEATURES: ${{ matrix.features }}
+        run: cargo test --locked $FEATURES
+      - name: Test unprivileged Linux TUN in network namespaces
+        if: matrix.features == ''
+        timeout-minutes: 10
+        run: |
+          cargo build --locked
+          if [[ ! -c /dev/net/tun ]]; then sudo modprobe tun; fi
+          sudo bash tests/linux_tun.sh "$PWD/target/debug/AvenRoute" "$(id -u)" "$(id -g)"
+
+  windows:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Run tests
-        run: cargo test --locked
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.x'
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+      - run: cargo build --locked --release
+      - run: python tests/smoke.py target/release/AvenRoute.exe
+      - run: python tests/windows_tun_startup.py target/release/AvenRoute.exe
+      - name: Package verified executable
+        shell: pwsh
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          $versionOutput = & target/release/AvenRoute.exe --version
+          if ($LASTEXITCODE -ne 0 -or $versionOutput -notmatch '^AvenRoute ([0-9][0-9A-Za-z.+-]*)$') { throw 'Unexpected version output' }
+          $version = $Matches[1]
+          if ($env:REF_TYPE -eq 'tag' -and $env:REF_NAME -ne "v$version") { throw 'Version does not match tag' }
+          New-Item -ItemType Directory -Force artifacts | Out-Null
+          $archive = "AvenRoute-$version-windows-x86_64.zip"
+          Compress-Archive -Path target/release/AvenRoute.exe,README.md,CHANGELOG.md,avenroute.example.yaml,avenroute.example.toml -DestinationPath "artifacts/$archive"
+          $sha = (Get-FileHash -Algorithm SHA256 "artifacts/$archive").Hash.ToLowerInvariant()
+          "$sha  $archive" | Set-Content -Encoding ascii artifacts/SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-x86_64
+          path: artifacts/
+          if-no-files-found: error
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: test
-    runs-on: windows-latest
+    needs: [linux, windows, router]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - name: Build release
-        run: cargo build --locked --release
-      - name: Rename binary
-        shell: pwsh
-        run: Rename-Item target/release/avenroute.exe AvenRoute.exe
-      - name: Upload to GitHub Release
-        uses: softprops/action-gh-release@v2
+      - uses: actions/download-artifact@v4
         with:
-          files: target/release/AvenRoute.exe
+          name: windows-x86_64
+          path: artifacts
+      - uses: actions/download-artifact@v4
+        with:
+          name: openwrt-mipsel
+          path: artifacts
+      - run: |
+          sha256sum *.tar.gz >> SHA256SUMS.txt
+          sha256sum --check SHA256SUMS.txt
+        working-directory: artifacts
+      - name: Detect a separately published release
+        id: existing
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases" --jq '.[].tag_name' > tags
+          if grep -Fxq "$GITHUB_REF_NAME" tags; then echo "skip=true" >> "$GITHUB_OUTPUT"; fi
+      - run: cp artifacts/SHA256SUMS.txt release-body.txt
+      - uses: softprops/action-gh-release@v2
+        if: steps.existing.outputs.skip != 'true'
+        with:
+          body_path: release-body.txt
+          files: artifacts/*
           fail_on_unmatched_files: true
+          draft: true
           prerelease: ${{ contains(github.ref_name, '-') }}

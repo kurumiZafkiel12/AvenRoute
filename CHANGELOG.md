@@ -1,5 +1,45 @@
 # Changelog
 
+## 0.1.8
+
+合并连续域名规则并保留首条匹配及真实序号。精简规则记录，缓存 GEOSITE，修复 DNS 别名、逻辑正则和 IDN 告警。Windows 按物理出口绑定 TUN 出站，加入 Clippy 门禁。增加 Linux TCP redir-port 和 OpenWrt MIPS 构建。
+
+## 0.1.7
+
+- Retain declared rule positions and report inactive GEOSITE and nested logic. Use the same evaluator for TCP, UDP and diagnostics.
+- Print recovery outcomes even for empty journals. Preserve damaged metadata on explicit quarantine.
+- Preserve AvenRoute.exe and gate signed release artifacts.
+
+
+## 0.1.6
+
+- Validate explicit Windows capture ranges against known DNS, proxy, listener, DIRECT and adapter addresses before changing routes.
+- Record route ownership before installation. On restart, verify process exit and interface identity before cleaning stale entries. Handle console shutdown signals.
+- Race upstream TCP connections with staggered starts and per-address timeouts so one unavailable address cannot consume the entire delay budget.
+- Reuse explicit authenticated polling connections to reduce TIME_WAIT sockets. Retry dynamic DNS port allocation on UDP conflicts without changing fixed-port errors.
+- Check protected release ancestry and asset digests in CI.
+
+## 0.1.5 Windows candidate
+
+- Install explicit IPv4 and IPv6 TUN routes in the Windows active store and remove owned routes on shutdown or setup failure.
+- Use GET for delay probes and report the specific stage when a probe times out.
+- Report the installed route count separately from adapter readiness.
+- Support orderly stop requests from the Windows desktop client and reduce the Wintun ring capacity to 4 MiB.
+
+## 0.1.5-rc.1
+
+- Bring the shared Linux/Windows TUN data plane to a Windows-native candidate.
+- Windows waits for Wintun setup before advertising readiness and exits if the capture session fails. Adapter operations use its numeric interface index and an active-only address and MTU configuration.
+- Apply the effective MTU to both Windows IP families and bound UDP replies to it. Capture routes and core egress remain externally managed.
+
+## 0.1.4
+
+- Carry forward the XHTTP, encrypted DNS, VMess UDP and Mux.Cool, and REALITY profiles from 0.1.3-rc.3.
+- Add an optional BoringSSL Chrome profile for ordinary TLS TCP outbounds, and XUDP for Vision over VLESS TCP + REALITY.
+- Add IPv6 forwarding, DNS hijack and direct UDP flow reuse to Windows TUN; system routes still require manual configuration.
+- Add a local TCP/UDP DNS listener with Fake-IP, optional system DNS fallback, strict routing policy validation, and controller authentication and request limits.
+- Restart health-check scheduling on reload and probe nodes concurrently while preserving fallback priority.
+
 ## 0.0.4
 
 - Add pure-Rust UDP-over-Proxy support for `socks5`, `shadowsocks` (AEAD SIP004), `trojan`, `vless` (including Reality), `hysteria2` (QUIC datagram), and `tuic` v5 (QUIC datagram), wired into SOCKS5 `UDP ASSOCIATE`.

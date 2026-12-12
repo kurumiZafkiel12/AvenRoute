@@ -26,6 +26,7 @@ pub enum Inbound {
     Socks5,
     Http,
     Mixed,
+    Redir,
 }
 
 #[derive(Clone)]
@@ -135,6 +136,19 @@ pub async fn handle(
     let mut client = BufReader::new(stream);
 
     let effective = match inbound {
+        Inbound::Redir => {
+            let target = crate::redir::original(client.get_ref())?;
+            let (mut upstream, name) = timeout(CONNECT_TIMEOUT, router.connect(&target)).await??;
+            let id = tracker.register(&target, &name, "tcp");
+            let mut cancel = tracker.subscribe_cancel();
+            let result = tokio::select! {
+                r = copy_bidirectional(&mut client, &mut upstream) => r,
+                _ = cancel.changed() => Ok((0, 0)),
+            };
+            let (up,down) = result.as_ref().copied().unwrap_or_default();
+            tracker.unregister(id,up,down);
+            return result.map(|_|());
+        }
         Inbound::Socks5 => Inbound::Socks5,
         Inbound::Http => Inbound::Http,
         Inbound::Mixed => {
@@ -153,7 +167,7 @@ pub async fn handle(
     match effective {
         Inbound::Socks5 => handle_socks5(&mut client, peer_ip, router, auth, tracker).await,
         Inbound::Http => handle_http(&mut client, router, auth, tracker).await,
-        Inbound::Mixed => unreachable!(),
+        Inbound::Redir | Inbound::Mixed => unreachable!(),
     }
 }
 
@@ -358,6 +372,7 @@ async fn handle_socks5_udp(
         "[::]:0"
     };
     let upstream_udp = UdpSocket::bind(remote_bind).await?;
+    crate::egress::bind(&upstream_udp,remote_bind.parse().unwrap())?;
 
     let mut tcp_buf = [0u8; 16];
     let mut c_buf = vec![0u8; 65535];
@@ -380,7 +395,7 @@ async fn handle_socks5_udp(
                 }
                 client_src = Some(src);
                 if let Some((target, payload)) = parse_socks5_udp_packet(&c_buf[..n]) {
-                    let (outbound, effective_target, _) = router.decide(&target).await;
+                    let (outbound, effective_target, _) = router.decide_udp(&target).await;
                     if router.outbounds().is_reject(&outbound) {
                         continue;
                     }
@@ -399,16 +414,7 @@ async fn handle_socks5_udp(
                             let _ = client_udp.send_to(&wrapped, src).await;
                         }
                         Ok(None) => {
-                            let dest_addrs = match effective_target.ip() {
-                                Some(ip) => vec![SocketAddr::new(ip, effective_target.port())],
-                                None => router
-                                    .outbounds()
-                                    .dns()
-                                    .resolve(&effective_target.dns_name(), effective_target.port())
-                                    .await
-                                    .unwrap_or_default(),
-                            };
-                            if let Some(dest) = dest_addrs.first() {
+                            if let Ok(dest) = router.outbounds().resolve_direct_udp(&effective_target).await {
                                 let _ = upstream_udp.send_to(payload, dest).await;
                             }
                         }
@@ -737,5 +743,14 @@ async fn reply_http(client: &mut Client, code: u16) -> io::Result<()> {
     let response = format!(
         "HTTP/1.1 {code} {reason}\r\n{extra}Content-Length: 0\r\nConnection: close\r\n\r\n"
     );
-    client.write_all(response.as_bytes()).await
+    client.write_all(response.as_bytes()).await?;
+    if code == 431 {
+        // On Windows a close with unread bytes may reset the connection before
+        // the peer sees the error. Send FIN first, then drain a bounded tail.
+        client.shutdown().await?;
+        let mut tail = client.take(HTTP_HEADER_LIMIT as u64);
+        let mut sink = tokio::io::sink();
+        let _ = timeout(Duration::from_millis(100), tokio::io::copy(&mut tail, &mut sink)).await;
+    }
+    Ok(())
 }

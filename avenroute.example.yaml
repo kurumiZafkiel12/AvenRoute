@@ -6,6 +6,10 @@ log-level: info
 external-controller: 127.0.0.1:9090
 secret: ""
 
+# tun:
+#   enable: true
+#   sniff-tcp: true
+
 dns:
   enable: true
   enhanced-mode: fake-ip
@@ -18,6 +22,15 @@ dns:
     - https://dns.alidns.com/dns-query
   fallback:
     - https://cloudflare-dns.com/dns-query
+  # default-nameserver:
+  #   - 223.5.5.5
+  # geosite-path: ./geosite.dat
+  # nameserver-policy:
+  #   'geosite:example-category': tls://dns.alidns.com
+  #   'rule-set:example-provider': quic://dns.alidns.com
+  #   '+.example.com':
+  #     - tls://dns.alidns.com
+  #     - quic://dns.alidns.com
 
 proxies:
   - name: "Example-SOCKS5"

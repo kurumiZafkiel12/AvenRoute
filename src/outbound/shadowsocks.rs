@@ -14,9 +14,12 @@ use rand::RngCore;
 use sha1::Sha1;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 
+#[cfg(feature="full")]
 use crate::dns::DnsResolver;
 use crate::outbound::socks5::encode_socks_addr;
-use crate::outbound::tls::{BoxStream, connect_tcp};
+use crate::outbound::tls::BoxStream;
+#[cfg(feature="full")]
+use crate::outbound::tls::connect_tcp;
 use crate::route::Target;
 
 const TAG_LEN: usize = 16;
@@ -72,6 +75,7 @@ impl SsCipher {
     }
 }
 
+#[expect(clippy::large_enum_variant, reason="Keep existing inline protocol state without adding heap allocations")]
 enum AeadKey {
     Aes128(Aes128Gcm),
     Aes256(Aes256Gcm),
@@ -99,7 +103,7 @@ impl AeadKey {
             Self::Aes256(c) => c.encrypt_in_place(nonce.into(), b"", buf),
             Self::ChaCha20(c) => c.encrypt_in_place(nonce.into(), b"", buf),
         };
-        res.map_err(|_| io::Error::new(io::ErrorKind::Other, "SS AEAD encrypt failed"))
+        res.map_err(|_| io::Error::other("SS AEAD encrypt failed"))
     }
 
     fn decrypt_in_place(&self, nonce: &[u8; 12], buf: &mut Vec<u8>) -> io::Result<()> {
@@ -462,7 +466,11 @@ async fn connect_ss2022_over(
     // Variable header: ATYP + ADDR + PORT + padding_len(u16 BE) + padding
     let mut var_hdr = Vec::with_capacity(64);
     encode_socks_addr(&mut var_hdr, target)?;
-    var_hdr.extend_from_slice(&0u16.to_be_bytes()); // 0 padding bytes
+    // SIP022 requires nonempty padding when this header contains no payload.
+    let mut padding = [0; 16];
+    rand::thread_rng().fill_bytes(&mut padding);
+    var_hdr.extend_from_slice(&(padding.len() as u16).to_be_bytes());
+    var_hdr.extend_from_slice(&padding);
 
     // Fixed header (11 bytes): type(0=client) + timestamp(u64 BE) + var_hdr_len(u16 BE)
     let ts = SystemTime::now()
@@ -736,6 +744,7 @@ impl AsyncWrite for Ss2022Stream {
 }
 
 #[allow(dead_code)]
+#[cfg(feature="full")]
 pub async fn connect_shadowsocks(
     server: &str,
     port: u16,
@@ -752,6 +761,32 @@ pub async fn connect_shadowsocks(
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, duplex};
+
+    #[tokio::test]
+    async fn ss2022_request_with_no_initial_payload_has_padding() {
+        let (client, mut server) = duplex(4096);
+        let cipher = SsCipher::Blake3Aes128Gcm;
+        let psk = [42; 16];
+        let target = Target::new("127.0.0.1", 8080).unwrap();
+        let _stream = connect_ss2022_over(Box::new(client), cipher, &STANDARD.encode(psk), &target)
+            .await
+            .unwrap();
+        let mut salt = [0; 16];
+        server.read_exact(&mut salt).await.unwrap();
+        let key = AeadKey::new(cipher, &derive_ss2022_subkey(&psk, &salt, 16));
+        let mut nonce = [0; 12];
+        let mut fixed = vec![0; 11 + TAG_LEN];
+        server.read_exact(&mut fixed).await.unwrap();
+        key.decrypt_in_place(&nonce, &mut fixed).unwrap();
+        increment_nonce(&mut nonce);
+        let len = u16::from_be_bytes([fixed[9], fixed[10]]) as usize;
+        let mut variable = vec![0; len + TAG_LEN];
+        server.read_exact(&mut variable).await.unwrap();
+        key.decrypt_in_place(&nonce, &mut variable).unwrap();
+        let padding = u16::from_be_bytes([variable[7], variable[8]]) as usize;
+        assert!(padding > 0, "SIP022 forbids an empty request with zero padding");
+        assert_eq!(variable.len(), 9 + padding);
+    }
 
     #[tokio::test]
     async fn shadowsocks_aead_roundtrip() {

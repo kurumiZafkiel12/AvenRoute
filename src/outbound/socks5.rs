@@ -1,5 +1,5 @@
 use std::io;
-use std::net::IpAddr;
+pub use crate::target::encode_socks_addr;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -107,32 +107,4 @@ pub async fn connect_socks5(
     }
 
     Ok(Box::new(stream))
-}
-
-pub fn encode_socks_addr(buf: &mut Vec<u8>, target: &Target) -> io::Result<()> {
-    match target.ip() {
-        Some(IpAddr::V4(v4)) => {
-            buf.push(1);
-            buf.extend_from_slice(&v4.octets());
-        }
-        Some(IpAddr::V6(v6)) => {
-            buf.push(4);
-            buf.extend_from_slice(&v6.octets());
-        }
-        None => {
-            let domain = target.host_str();
-            let bytes = domain.as_bytes();
-            if bytes.len() > 255 {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "domain name exceeds 255 bytes",
-                ));
-            }
-            buf.push(3);
-            buf.push(bytes.len() as u8);
-            buf.extend_from_slice(bytes);
-        }
-    }
-    buf.extend_from_slice(&target.port().to_be_bytes());
-    Ok(())
 }
