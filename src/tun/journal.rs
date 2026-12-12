@@ -59,8 +59,21 @@ impl Journal {
         Ok(Self { path: dir.join("tun-routes.json"), _lock: lock })
     }
 
-    pub(super) fn recover(&self, wintun: &wintun::Wintun) -> io::Result<()> {
-        if !self.path.try_exists()? { return Ok(()); }
+    pub(super) fn pending(&self, force: bool) -> io::Result<bool> {
+        if !self.path.try_exists()? { return Ok(false) }
+        let data=fs::read(&self.path)?;
+        if force && serde_json::from_slice::<Record>(&data).is_err(){
+            // No trusted interface identity remains. Quarantine metadata only.
+            fs::rename(&self.path,self.path.with_extension(format!("corrupt-{}",rand::random::<u64>())))?;
+            eprintln!("[warn] corrupt TUN journal quarantined; unowned routes left intact");
+            return Ok(false)
+        }
+        let _: Record=serde_json::from_slice(&data)?;
+        Ok(true)
+    }
+
+    pub(super) fn recover(&self, wintun: &wintun::Wintun) -> io::Result<usize> {
+        if !self.path.try_exists()? { return Ok(0); }
         let mut record: Record = serde_json::from_slice(&fs::read(&self.path)?)?;
         if !dead(record.pid)? { return Err(io::Error::other("TUN owner still running")); }
         let mut count = 0;
@@ -86,8 +99,7 @@ impl Journal {
             }
         }
         fs::remove_file(&self.path)?;
-        println!("TUN-RECOVERED {count}");
-        Ok(())
+        Ok(count)
     }
 
     fn save(&self, record: &Record) -> io::Result<()> {

@@ -3,10 +3,12 @@ use std::io;
 mod journal;
 
 #[cfg(windows)]
-pub(crate) fn recover_windows() -> io::Result<()> {
+pub(crate) fn recover_windows(force: bool) -> io::Result<usize> {
+    let journal=journal::Journal::acquire()?;
+    if !journal.pending(force)? {return Ok(0)}
     let path = std::env::current_exe()?.with_file_name("wintun.dll");
     let driver = unsafe { wintun::load_from_path(path) }.map_err(io::Error::other)?;
-    journal::Journal::acquire()?.recover(&driver)
+    journal.recover(&driver)
 }
 
 #[cfg(any(windows, target_os = "linux", test))]
@@ -216,7 +218,9 @@ impl WindowsTun {
         let wintun = unsafe { wintun::load_from_path(&path) }
             .map_err(|e| io::Error::other(format!("failed to load wintun.dll: {e}")))?;
         let journal = journal::Journal::acquire()?;
-        journal.recover(&wintun)?;
+        if journal.pending(false)? {
+            println!("TUN-RECOVERED {}",journal.recover(&wintun)?);
+        }
         let adapter =
             wintun::Adapter::create(&wintun, name, "AvenRoute TUN", None).map_err(|e| {
                 io::Error::other(format!(

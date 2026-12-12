@@ -33,8 +33,11 @@ const EXAMPLE: &str = include_str!("../avenroute.example.toml");
 async fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<String> = env::args().skip(1).collect();
     #[cfg(windows)]
-    if args.as_slice() == ["--recover-tun"] {
-        tun::recover_windows()?;
+    if args.as_slice() == ["--recover-tun"] || args.as_slice() == ["--recover-tun","--force"] {
+        match tun::recover_windows(args.len()==2) {
+            Ok(n)=>println!("TUN-RECOVERED {n}"),
+            Err(e)=>{println!("TUN-RECOVERED-FAILED {e}"); return Err(e.into());}
+        }
         return Ok(());
     }
     let config_path: Option<PathBuf> = match args.as_slice() {
